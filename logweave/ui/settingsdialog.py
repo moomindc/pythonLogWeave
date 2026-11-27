@@ -32,6 +32,7 @@ reads what came out.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -40,6 +41,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -56,6 +58,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import profile as pf
+from ..highlight import toml_io
 from ..highlight.builtins import USER_SET
 from ..highlight.rules import HighlightRule, Ruleset, RulesetGroup
 from ..session import timefmt
@@ -111,6 +114,11 @@ class Settled:
     """
     active_sets: set[str] = field(default_factory=set)
     user_rules: list[HighlightRule] = field(default_factory=list)
+
+
+def _s(items) -> str:
+    """An "s" unless there is exactly one of them."""
+    return "" if len(items) == 1 else "s"
 
 
 class HighlightPage(QWidget):
@@ -183,6 +191,28 @@ class HighlightPage(QWidget):
             buttons.addWidget(btn)
         buttons.addStretch(1)
         own_box.addLayout(buttons)
+
+        share = QHBoxLayout()
+        self.import_btn = QPushButton("&Import…")
+        self.export_btn = QPushButton("E&xport…")
+        self.import_btn.setToolTip(
+            "Add the rules in a shared .toml file to your own")
+        self.export_btn.setToolTip(
+            "Write your rules to a .toml file others can review and import")
+        self.import_btn.clicked.connect(self.import_rules)
+        self.export_btn.clicked.connect(self.export_rules)
+        share.addWidget(self.import_btn)
+        share.addWidget(self.export_btn)
+        share.addStretch(1)
+        own_box.addLayout(share)
+
+        self.io_status = QLabel()
+        self.io_status.setWordWrap(True)
+        self.io_status.setStyleSheet(f"color: {theme.DIM};")
+        self.io_status.setVisible(False)
+        self.io_notes: list[str] = []
+        """The last import's or export's complaints, for the tests to read."""
+        own_box.addWidget(self.io_status)
 
         self.hint = QLabel(
             "A rule set to <b>view + strips</b> is also marked on the minimap "
@@ -319,6 +349,110 @@ class HighlightPage(QWidget):
         self._rules.insert(target, self._rules.pop(row))
         self._reload(target)
 
+
+    # ------------------------------------------------------------------
+    # sharing a rule set (SPEC 10.1, 12.3)
+    # ------------------------------------------------------------------
+
+    def import_rules(self) -> None:
+        """Pick a file and import it. The work is in `import_from`."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Rule Set", "", toml_io.FILE_FILTER)
+        if path:
+            self.import_from(Path(path))
+
+    def import_from(self, path: Path | str) -> list[str]:
+        """
+        Add the rules in `path` to this reader's own, and say what happened.
+
+        **Added, not replaced.** A colleague's file is nearly always *more*
+        rules rather than a different set of them, and replacing would make
+        importing the wrong file cost the reader work they cannot get back. It
+        is also why this is safe to do before OK: the page edits a working
+        copy, so Cancel still undoes the whole import.
+
+        A rule whose name is already taken is skipped rather than renamed or
+        overwritten. Names are the handle `Ruleset.remove`, `replace_rule` and
+        `set_enabled` all take, so two rules sharing one would make an edit
+        land on whichever came first and look like it had done nothing -- and
+        silently renaming a colleague's rule would break the `[[rule]]` table
+        they are reviewing against.
+
+        Returns the notes, which are also shown next to the list; the return is
+        what lets a test read them without scraping a label.
+        """
+        rules, notes = toml_io.load(path)
+        taken = self._names()
+        added = []
+        for rule in rules:
+            if rule.name in taken:
+                notes.append(f"{rule.name!r} is already in your rules, skipped")
+                continue
+            taken.add(rule.name)
+            added.append(rule)
+
+        self._rules.extend(added)
+        self._reload(len(self._rules) - 1 if added else -1)
+        if added:
+            # Importing rules and leaving them switched off would read as the
+            # import not having worked.
+            self.user_box.setChecked(True)
+
+        label = toml_io.name_of_file(path)
+        what = f"{label!r}: " if label else ""
+        if added:
+            summary = f"{what}added {len(added)} rule{_s(added)}"
+        elif rules:
+            summary = f"{what}nothing to add"
+        else:
+            summary = f"{what}no rules imported"
+        self._say(summary, notes)
+        return notes
+
+    def export_rules(self) -> None:
+        """Pick a file and export to it. The work is in `export_to`."""
+        start = str(Path.home() / toml_io.DEFAULT_NAME)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Rule Set", start, toml_io.FILE_FILTER)
+        if path:
+            self.export_to(Path(path))
+
+    def export_to(self, path: Path | str) -> list[str]:
+        """
+        Write this reader's rules to `path`, and say what happened.
+
+        Exports the **working copy**, including edits not yet applied: the
+        dialog is where rules are made, and having to OK before sharing would
+        mean the file could not be written in the same visit it was composed
+        in.
+
+        An unwritable path is reported rather than raised. Export is a thing a
+        reader does from a file dialog, so picking somewhere they cannot write
+        is an ordinary outcome and not a fault.
+        """
+        try:
+            written = toml_io.save(self._rules, path)
+        except OSError as exc:
+            note = f"could not be written: {exc.strerror or exc}"
+            self._say("export failed", [note])
+            return [note]
+        self._say(f"exported {len(self._rules)} rule{_s(self._rules)} "
+                  f"to {written.name}", [])
+        return []
+
+    def _say(self, summary: str, notes: list[str]) -> None:
+        """
+        Report an import or export beside the list, notes and all.
+
+        Every note, not a count of them. A dropped rule names itself and says
+        why, and that is the whole value of the defensive reader: "3 rules were
+        skipped" sends the reader back to the file with nothing to look for.
+        """
+        self.io_notes = list(notes)
+        lines = [summary, *notes] if notes else [summary]
+        self.io_status.setText("<br>".join(
+            line.replace("&", "&amp;").replace("<", "&lt;") for line in lines))
+        self.io_status.setVisible(True)
 
 class SettingsDialog(QDialog):
     """

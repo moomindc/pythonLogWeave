@@ -27,6 +27,30 @@ Usage
     python tools/gen_corpus.py --out tests/corpus --perf 1mb,100mb
     python tools/gen_corpus.py --out D:/big --perf 1gb --only perf
 
+The large set the README measures on
+------------------------------------
+The README's large-set section and SPEC 14.1i are measured on **1.342 GB in
+eight files**. That set is reproduced by:
+
+    python tools/gen_corpus.py --out D:/big --only perf \
+        --perf 1280mb --perf-multi --perf-files 8 --perf-no-single
+
+which writes ``perf-1280mb/multi/part00..07.log`` -- eight files of 160 MiB,
+1,342,177,280 bytes in total, around 20.17 M entries at ~66.6 bytes each, every
+file spanning the same 24 hours so the merge interleaves row for row.
+
+**This is the harness debt that `docs/BACKLOG.md` recorded.** Those figures were
+originally taken with a throwaway script that was never committed, which made
+them the one set of measurements in the project that could not be re-run -- and
+they are the measurements that found the worst defect (the paint-path cost in
+`Session.rows`, which was proportional to how much log was open and therefore
+*invisible* at small sizes). ``--perf-files`` and ``--perf-no-single`` exist so
+that command is all it takes. Expect a few minutes and 1.4 GB of disk.
+
+The entry count moves by a fraction of a percent with ``--seed``, because line
+lengths vary; the byte total does not, since generation runs until the target is
+reached.
+
 Timezone caveat
 ---------------
 Zone-aware formats (``ymd_t_hms_z``, ``apache_access``) and the epoch formats are
@@ -665,15 +689,41 @@ def gen_perf_file(path: Path, target_bytes: int, rng: random.Random,
     )
 
 
+PERF_PARTS = 10
+"""
+How many files `--perf-multi` splits a tier across, by default.
+
+Ten is NFR-2's shape -- "10 x 100MB files". It is a default rather than a
+constant because the large-set measurements in the README (SPEC 14.1i) were
+taken on **eight** files, and for a while nothing committed could reproduce
+that set; see `--perf-files`.
+"""
+
+
 def scenario_perf(out: Path, rng: random.Random, target_bytes: int,
-                  multi: bool) -> dict:
+                  multi: bool, *, parts: int = PERF_PARTS,
+                  single: bool = True) -> dict:
+    """
+    One large file, and optionally the same byte budget split across `parts`.
+
+    `single` exists so a multi-file set can be generated *without* a
+    same-sized single file beside it. Reproducing the README's 1.342 GB
+    eight-file set otherwise meant generating 2.7 GB and ignoring half, which
+    is the kind of friction that stops a measurement being re-run at all.
+
+    Every file starts at the same instant and spans the same 24 hours
+    (`gen_perf_file`), so a multi-file set interleaves row for row instead of
+    concatenating -- the shape that makes merging do real work.
+    """
     out.mkdir(parents=True, exist_ok=True)
-    files = [gen_perf_file(out / "single.log", target_bytes, rng)]
+    files = []
+    if single:
+        files.append(gen_perf_file(out / "single.log", target_bytes, rng))
     if multi:
         sub = out / "multi"
         sub.mkdir(exist_ok=True)
-        each = max(1 << 10, target_bytes // 10)
-        for i in range(10):
+        each = max(1 << 10, target_bytes // parts)
+        for i in range(parts):
             files.append(gen_perf_file(sub / f"part{i:02d}.log", each, rng))
             files[-1].name = f"multi/part{i:02d}.log"
     return {"files": files, "merged": None}
@@ -713,11 +763,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only", default="", help="comma list of scenarios (basic,formats,edge,perf)")
     ap.add_argument("--perf", default="", help="comma list of perf tiers, e.g. 1mb,100mb,1gb")
     ap.add_argument("--perf-multi", action="store_true",
-                    help="also generate the 10-file set per tier (NFR-2)")
+                    help="also generate the multi-file set per tier (NFR-2)")
+    ap.add_argument("--perf-files", type=int, default=PERF_PARTS,
+                    metavar="N",
+                    help=f"how many files --perf-multi splits a tier across "
+                         f"(default: {PERF_PARTS}, which is NFR-2's shape). "
+                         f"Use 8 to reproduce the README's large set")
+    ap.add_argument("--perf-no-single", action="store_true",
+                    help="with --perf-multi, do not also write the "
+                         "same-sized single.log beside it")
     args = ap.parse_args(argv)
 
     wanted = [s.strip() for s in args.only.split(",") if s.strip()] or list(SCENARIOS)
     tiers = [t.strip() for t in args.perf.split(",") if t.strip()]
+
+    if args.perf_files < 1:
+        print("--perf-files must be at least 1", file=sys.stderr)
+        return 2
+    if args.perf_no_single and not args.perf_multi:
+        # Otherwise a tier is asked for and nothing is written, which looks
+        # like a generator that silently did nothing.
+        print("--perf-no-single needs --perf-multi, or no files would be "
+              "written", file=sys.stderr)
+        return 2
 
     args.out.mkdir(parents=True, exist_ok=True)
     total_bytes = 0
@@ -749,7 +817,9 @@ def main(argv: list[str] | None = None) -> int:
         rng = random.Random(args.seed ^ target)
         directory = args.out / f"perf-{tier.lower()}"
         t0 = time.perf_counter()
-        result = scenario_perf(directory, rng, target, args.perf_multi)
+        result = scenario_perf(directory, rng, target, args.perf_multi,
+                               parts=args.perf_files,
+                               single=not args.perf_no_single)
         write_manifest(directory, f"perf-{tier.lower()}", args.seed, result)
         size = sum(f.size for f in result["files"])
         total_bytes += size

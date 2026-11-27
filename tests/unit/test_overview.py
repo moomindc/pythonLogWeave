@@ -33,6 +33,7 @@ from logweave.session.overview import (
     MARK_GUTTER_MAX,
     MIN_MARK_PX,
     ORDINARY,
+    TEXTMAP_CHARS_PER_PX,
     StripTheme,
     _rgb,
     band_widths,
@@ -41,8 +42,10 @@ from logweave.session.overview import (
     render_density_rgba,
     render_mark_gutter,
     render_rgba,
+    render_textmap_rgba,
     widths_for,
 )
+from logweave.session.rowshape import display_lines
 
 US = 1_000_000
 HEIGHT = 40
@@ -500,13 +503,13 @@ def test_the_minimap_fills_the_width_and_the_timeline_does_not(gapped, needle):
     s.close()
 
 
-def test_the_timeline_is_one_colour_and_left_justified(gapped):
+def test_the_timeline_is_left_justified_and_grey_where_nothing_is_wrong(gapped):
     """
-    FR-33 as redesigned: quantity per time period, nothing else.
+    A log with nothing above INFO in it is still a monochrome bar chart.
 
-    Severity is not on this strip -- it is on the minimap, which is also the
-    one you scroll with. Two variables competing on one 64-pixel column was
-    what made them indistinguishable.
+    That is `_density_lut`: below `palette.COLOUR_FROM` the bar is the
+    timeline's own grey, not the minimap's near-background `ORDINARY`, because
+    here those pixels *are* the measurement. A healthy log must look like one.
     """
     s = session_over(gapped)
     strip = s.overview.timeline(HEIGHT)
@@ -514,11 +517,40 @@ def test_the_timeline_is_one_colour_and_left_justified(gapped):
     th = StripTheme()
 
     seen = {tuple(c) for c in np.unique(buf[..., 0:3].reshape(-1, 3), axis=0)}
-    assert seen <= {th.density, th.background}, "the timeline uses two colours"
+    assert seen <= {th.density, th.background}, "no colour where nothing is wrong"
+    assert ORDINARY not in seen, "the timeline does not use the minimap's dim grey"
 
     busiest = int(np.argmax(strip.totals))
     assert tuple(buf[busiest, 0, 0:3]) == th.density, "bars start at the left edge"
     assert tuple(buf[busiest, WIDTH - 1, 0:3]) == th.density
+    s.close()
+
+
+def test_the_timeline_colours_the_bar_by_what_is_in_the_slice(needle):
+    """
+    M8a, reversing M5: FR-33's severity colour is on this strip after all.
+
+    Length still answers "how much", so the grey is still there and still
+    proportional -- the colour is divided along the bar it was already drawing.
+    """
+    s = session_over(needle)
+    strip = s.overview.timeline(HEIGHT)
+    buf = render_density_rgba(strip, WIDTH)
+    error = _rgb(palette.SEVERITY_COLOURS[Severity.ERROR])
+
+    hits = np.argwhere((buf[..., 0:3] == np.array(error, dtype=np.uint8))
+                       .all(axis=2))
+    assert hits.size, "the one ERROR has to reach the pixels"
+    row = int(hits[0][0])
+    assert int(strip.counts[row][int(Severity.ERROR)]) == 1
+    assert (hits[:, 0] == row).all(), "and only in the pixel it happened in"
+
+    # Highest class first, so the mark is at the left edge and findable by
+    # reading one column -- `_RUN_CLASSES`, which both strips share.
+    assert tuple(buf[row, 0, 0:3]) == error
+    assert tuple(buf[row, MIN_MARK_PX - 1, 0:3]) == error
+    assert tuple(buf[row, MIN_MARK_PX, 0:3]) == StripTheme().density
+    s.close()
 
 
 def test_the_timeline_bar_is_proportional_to_the_entry_count(tmp_path):
@@ -774,3 +806,245 @@ def test_a_zero_sized_gutter_is_an_empty_buffer_not_an_error():
     edges = np.arange(0, 11, dtype=np.int64) * US
     assert render_mark_gutter([layer([1 * US])], edges, 10, 0).size == 0
     assert render_mark_gutter([layer([1 * US])], edges, 0, 4).size == 0
+
+
+# ---------------------------------------------------------------------------
+# the text map (SPEC 8.3 as built at M8a, FR-32)
+# ---------------------------------------------------------------------------
+
+TRACE_FRAMES = 14
+
+
+@pytest.fixture
+def traced(tmp_path):
+    """
+    Two hundred one-line entries with a Java stack trace in the middle.
+
+    Continuation lines under one clock reading, which is both the shape the
+    text map exists to show and the thing the old compressed minimap could not
+    show at all: the whole trace was one row of one pixel.
+    """
+    lines = []
+    for sec in range(200):
+        stamp = f"2026-10-04 11:{sec // 60:02d}:{sec % 60:02d}.000000"
+        if sec == 100:
+            lines.append(f"{stamp} ERROR order 55 failed")
+            lines.append("java.lang.IllegalStateException: pool exhausted")
+            lines += [
+                f"    at com.example.Thing{f}.handle(Thing{f}.java:{41 + f})"
+                for f in range(TRACE_FRAMES)
+            ]
+        else:
+            lines.append(f"{stamp} INFO request {sec} handled")
+    path = tmp_path / "traced.log"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def trace_row(s) -> int:
+    return next(r.row for r in s.rows(0, s.total_rows) if r.multiline)
+
+
+def test_a_multiline_entry_is_one_line_of_the_map_per_line_of_itself(traced):
+    """
+    The property the whole redesign rests on: the map measures what the view
+    paints, line for line, because `rowshape.display_lines` is the single
+    definition of what an entry's lines are.
+    """
+    s = session_over(traced)
+    row = trace_row(s)
+    tmap = s.overview.textmap(400, top_row=row, page_rows=10, px_per_line=4)
+
+    mine = np.flatnonzero(tmap.rows == row)
+    entry = s.rows(row, 1)[0]
+    assert mine.size == len(display_lines(entry)) == TRACE_FRAMES + 2
+    # The first line is the entry's own; every one after it is a continuation.
+    assert not bool(tmap.cont[mine[0]])
+    assert bool(tmap.cont[mine[1:]].all())
+    # And they all carry the entry's severity, so the trace is one mark.
+    assert (tmap.severity[mine] == int(Severity.ERROR)).all()
+    s.close()
+
+
+def test_the_window_follows_the_viewport_and_is_centred_on_it(traced):
+    """
+    SPEC 8.3: the spare capacity is split above and below, so the box sits in
+    the middle of the strip while there is log on both sides of it.
+    """
+    s = session_over(traced)
+    tmap = s.overview.textmap(400, top_row=150, page_rows=10, px_per_line=4)
+    assert tmap.top_row < 150 < tmap.bottom_row
+    above = int(np.flatnonzero(tmap.rows == 150)[0])
+    below = tmap.lines - above
+    assert abs(above - below) <= 12, f"box is not centred: {above} / {below}"
+
+    # Moved, and moved the right way.
+    later = s.overview.textmap(400, top_row=170, page_rows=10, px_per_line=4)
+    assert later.top_row > tmap.top_row
+    s.close()
+
+
+def test_the_window_clamps_at_the_start_of_the_merge(traced):
+    """At the top of the log there is nothing above to show, so the box is."""
+    s = session_over(traced)
+    tmap = s.overview.textmap(400, top_row=0, page_rows=10, px_per_line=4)
+    assert tmap.top_row == 0
+    assert tmap.pixel_of_row(0) == 0
+    s.close()
+
+
+def test_the_zoom_decides_how_many_lines_the_strip_shows(traced):
+    """
+    Fewer pixels a line, more lines on the strip -- which is the only thing a
+    zoom means here.
+    """
+    s = session_over(traced)
+    coarse = s.overview.textmap(400, top_row=100, page_rows=10, px_per_line=8)
+    fine = s.overview.textmap(400, top_row=100, page_rows=10, px_per_line=2)
+    assert fine.lines > coarse.lines
+    assert coarse.lines == 400 // 8
+    assert fine.height == 400
+    s.close()
+
+
+def test_the_bar_is_as_long_as_the_line_and_starts_where_the_text_does(traced):
+    """
+    The two things a text map encodes: indentation and length. A stack frame is
+    indented and long; the request lines around it are neither.
+    """
+    s = session_over(traced)
+    row = trace_row(s)
+    tmap = s.overview.textmap(400, top_row=row, page_rows=4, px_per_line=4)
+    buf = render_textmap_rgba(tmap, WIDTH)
+    bg = StripTheme().background
+
+    frame = int(np.flatnonzero(tmap.cont)[1])     # an indented stack frame
+    assert int(tmap.indent[frame]) == 4
+    y = frame * tmap.px_per_line
+    blank = int(tmap.indent[frame]) // TEXTMAP_CHARS_PER_PX
+    assert tuple(buf[y, 0, 0:3]) == bg, "the indent is not drawn"
+    assert tuple(buf[y, blank - 1, 0:3]) == bg
+    assert tuple(buf[y, blank, 0:3]) != bg, "the bar starts at the text"
+
+    bar = int(tmap.length[frame] - tmap.indent[frame]) // TEXTMAP_CHARS_PER_PX
+    assert tuple(buf[y, blank + bar - 1, 0:3]) != bg
+    assert tuple(buf[y, blank + bar, 0:3]) == bg, "the bar outran the line"
+    s.close()
+
+
+def test_a_trace_is_a_bright_head_over_a_dimmer_block(traced):
+    """
+    `CONT_MIX`: the trace belongs to the line above it, so it is one mark in
+    two tones rather than fifteen separate errors.
+    """
+    s = session_over(traced)
+    row = trace_row(s)
+    tmap = s.overview.textmap(400, top_row=row, page_rows=4, px_per_line=4)
+    buf = render_textmap_rgba(tmap, WIDTH)
+
+    mine = np.flatnonzero(tmap.rows == row)
+    head = tuple(buf[int(mine[0]) * 4, 0, 0:3])
+    body = tuple(buf[int(mine[1]) * 4, 0, 0:3])
+    error = _rgb(palette.SEVERITY_COLOURS[Severity.ERROR])
+    assert head == error, "the head is the entry's own colour"
+    assert body != head
+    # Dimmer, not a different hue: between the background and the head.
+    for b, h, g in zip(body, head, StripTheme().background, strict=True):
+        assert min(g, h) <= b <= max(g, h)
+    s.close()
+
+
+def test_an_ordinary_line_is_legible_and_not_the_minimaps_dim_grey(traced):
+    """
+    On a text map the quiet classes *are* the text, so they are drawn in
+    `StripTheme.text` rather than in `ORDINARY` -- see that field.
+    """
+    s = session_over(traced)
+    tmap = s.overview.textmap(400, top_row=0, page_rows=4, px_per_line=4)
+    buf = render_textmap_rgba(tmap, WIDTH)
+    assert tuple(buf[0, 0, 0:3]) == StripTheme().text
+    assert tuple(buf[0, 0, 0:3]) != ORDINARY
+    s.close()
+
+
+def test_a_click_maps_to_the_entry_the_line_belongs_to(traced):
+    """
+    Clicking the body of a stack trace means the trace, not a line number
+    nobody can seek to.
+    """
+    s = session_over(traced)
+    row = trace_row(s)
+    tmap = s.overview.textmap(400, top_row=row, page_rows=4, px_per_line=4)
+    mine = np.flatnonzero(tmap.rows == row)
+
+    for line in (int(mine[0]), int(mine[-1])):
+        for dy in range(tmap.px_per_line):
+            assert tmap.row_at_pixel(line * tmap.px_per_line + dy) == row
+    # And the box covers every line of it.
+    assert tmap.pixel_of_row(row) == int(mine[0]) * tmap.px_per_line
+    assert tmap.pixel_of_row(row, after=True) == \
+        (int(mine[-1]) + 1) * tmap.px_per_line
+    s.close()
+
+
+def test_a_click_outside_the_map_is_clamped_rather_than_wrapped(traced):
+    s = session_over(traced)
+    tmap = s.overview.textmap(400, top_row=100, page_rows=4, px_per_line=4)
+    assert tmap.row_at_pixel(-50) == tmap.top_row
+    assert tmap.row_at_pixel(10_000) == tmap.bottom_row
+    assert tmap.pixel_of_row(0) == 0
+    assert tmap.pixel_of_row(10 ** 9) == tmap.height
+    s.close()
+
+
+def test_the_times_run_one_per_pixel_row_and_never_backwards(traced):
+    """
+    What the mark gutter and the find line are drawn against -- see
+    `TextMap.times`. A run of equal values down the lines of one entry is
+    correct: they were all written at the same instant.
+    """
+    s = session_over(traced)
+    row = trace_row(s)
+    tmap = s.overview.textmap(400, top_row=row, page_rows=4, px_per_line=4)
+    assert tmap.times.size == tmap.height + 1
+    assert (np.diff(tmap.times) >= 0).all()
+
+    mine = np.flatnonzero(tmap.rows == row)
+    span = tmap.times[int(mine[0]) * 4:(int(mine[-1]) + 1) * 4]
+    assert len(set(span.tolist())) == 1, "one entry, one timestamp"
+    s.close()
+
+
+def test_a_short_log_leaves_the_rest_of_the_strip_blank(tmp_path):
+    """
+    A window that cannot fill the strip must not repeat its last line down it,
+    and must not claim a height it has not drawn.
+    """
+    s = session_over(write_log(tmp_path / "tiny.log",
+                               [(i, "INFO", f"line {i}") for i in range(3)]))
+    tmap = s.overview.textmap(400, top_row=0, page_rows=1, px_per_line=4)
+    assert tmap.lines == 3
+    assert tmap.height == 12
+    assert render_textmap_rgba(tmap, WIDTH).shape[0] == 12
+    s.close()
+
+
+def test_an_empty_session_is_an_empty_map_not_an_error():
+    s = Session()
+    tmap = s.overview.textmap(400, top_row=0, page_rows=1, px_per_line=4)
+    assert tmap.lines == 0
+    assert tmap.row_at_pixel(10) == 0
+    buf = render_textmap_rgba(tmap, WIDTH)
+    assert (buf[..., 0:3] == np.array(StripTheme().background)).all()
+
+
+def test_the_fitted_strip_is_still_there_and_still_row_proportional(traced):
+    """
+    `strips.FIT` keeps the pre-M8a minimap, so nothing was lost by the change --
+    see `Overview.minimap`.
+    """
+    s = session_over(traced)
+    strip = s.overview.minimap(HEIGHT)
+    assert strip.rows is not None
+    assert int(strip.counts.sum()) == s.total_rows
+    s.close()

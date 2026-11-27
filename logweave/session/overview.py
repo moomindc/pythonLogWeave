@@ -57,6 +57,7 @@ import numpy as np
 from ..index.histogram import CLASSES, Histogram
 from ..index.severity import Severity
 from . import palette
+from .rowshape import display_lines, shape_of
 
 MIN_MARK_PX = 2
 """
@@ -126,6 +127,159 @@ class Strip:
         present = self.counts > 0
         idx = CLASSES - 1 - np.argmax(present[:, ::-1], axis=1)
         return np.where(present.any(axis=1), idx, -1).astype(np.int64)
+
+
+TEXTMAP_CHUNK = 64
+"""Entries per `session.rows` call while a text map is walked. See `_gather`."""
+
+
+@dataclass(frozen=True)
+class TextMap:
+    """
+    The minimap as a map of the text -- SPEC 8.3 as built at M8a, FR-32.
+
+    A window of **display lines** around the viewport, at a fixed zoom of
+    `px_per_line` pixel rows each, with the characters thrown away and the
+    geometry kept. What the strip draws from, and what it scrolls.
+
+    ## Why this replaced the row-proportional strip
+
+    The old minimap compressed the whole merge into the strip's height. On
+    anything but a small log that means a pixel row covers more entries than a
+    screenful shows, and what survives the compression is one number: the
+    severity mix. It was a heat strip -- useful for "is there an error in this
+    file", useless for "what is the shape of this log", and there was nothing
+    to scroll because it was all already on screen.
+
+    At a fixed zoom the strip shows a few hundred lines around where you are
+    reading, so a stack trace is a block of indented lines, a JSON dump is a
+    wall, and a quiet stretch of short lines is visibly quiet -- the thing
+    Sublime's minimap is for, and the thing D4 asked for by naming it.
+
+    ## What it is not
+
+    Not an overview of the whole stream. That is now the timeline's job alone
+    (SPEC 8.2), which is one reason the timeline took on severity colour at the
+    same time: between them the two strips still answer "where is the trouble
+    in this log" and "what am I looking at", and each now does one of them
+    properly instead of both doing the first.
+
+    `times` and `height` are named to match `Strip`, so everything the widgets
+    share -- the user-rule gutter, the find's current-hit line, the identity
+    memo check -- works on either without knowing which it has.
+    """
+
+    height: int
+    """Pixel rows, which is the strip's height: `lines * px_per_line`, capped."""
+
+    px_per_line: int
+    rows: np.ndarray
+    """`(lines,)` int64: the merged row each display line belongs to."""
+
+    indent: np.ndarray
+    """`(lines,)` int64 characters of leading whitespace."""
+
+    length: np.ndarray
+    """`(lines,)` int64 characters in the line, indent included."""
+
+    severity: np.ndarray
+    """`(lines,)` int64: the owning entry's class, repeated down its lines."""
+
+    cont: np.ndarray
+    """`(lines,)` bool: a continuation line rather than an entry's first."""
+
+    times: np.ndarray
+    """
+    `(height + 1,)` int64 wall_us, one edge per pixel row.
+
+    Per *pixel* row and not per line, because this is the array the mark gutter
+    and the find line are drawn against (`MarkLayer.pixels`) and they work in
+    pixels. Non-decreasing, with a run of equal values down the lines of one
+    entry -- they were all written at the same instant, and saying otherwise
+    would put a rule's mark on the wrong line of a trace.
+    """
+
+    @property
+    def lines(self) -> int:
+        return int(self.rows.size)
+
+    @property
+    def top_row(self) -> int:
+        return int(self.rows[0]) if self.rows.size else 0
+
+    @property
+    def bottom_row(self) -> int:
+        return int(self.rows[-1]) if self.rows.size else 0
+
+    def pixel_of_row(self, row: int, *, after: bool = False) -> int:
+        """
+        Where a merged row starts on the strip, in pixel rows.
+
+        `after` asks for the pixel *past* the row's last line instead, which is
+        what the bottom edge of the viewport box wants: a box drawn to the
+        start of the row below would be a line short on every entry.
+
+        A row above the window clamps to 0 and one below it to the height, so
+        the box is still drawn -- partly, and in the right direction -- while a
+        tall entry has pushed the view past the window's end.
+        """
+        if not self.rows.size:
+            return 0
+        row = int(row)
+        if row < self.top_row:
+            return 0
+        if row > self.bottom_row:
+            return self.height
+        side = "right" if after else "left"
+        at = int(np.searchsorted(self.rows, row, side=side))
+        return max(0, min(self.height, at * self.px_per_line))
+
+    def row_at_pixel(self, pixel: int) -> int:
+        """The merged row a click at `pixel` means."""
+        if not self.rows.size:
+            return 0
+        line = max(0, min(int(pixel) // self.px_per_line, self.lines - 1))
+        return int(self.rows[line])
+
+    def line_at_pixel(self, pixel: int) -> int:
+        return max(0, min(int(pixel) // self.px_per_line, self.lines - 1))
+
+
+def _empty_textmap(height: int, px: int) -> TextMap:
+    empty = np.zeros(0, dtype=np.int64)
+    return TextMap(height=height, px_per_line=px, rows=empty,
+                   indent=empty.copy(), length=empty.copy(),
+                   severity=empty.copy(),
+                   cont=np.zeros(0, dtype=bool),
+                   times=np.zeros(height + 1, dtype=np.int64))
+
+
+def _textmap(height: int, px: int, rows, indent, length, sev, cont,
+             times) -> TextMap:
+    """
+    Assemble the walked lists into arrays, and spread the times over pixels.
+
+    `height` is trimmed to what the lines actually fill, so a window at the end
+    of a short log leaves the bottom of the strip as background rather than
+    repeating its last line down it.
+    """
+    if not rows:
+        return _empty_textmap(height, px)
+    filled = min(height, len(rows) * px)
+    edges = np.repeat(np.asarray(times, dtype=np.int64), px)[:filled]
+    # One more edge than pixel rows, as `Strip.times` has: the last range needs
+    # an upper bound, and a mark landing exactly on the final line must fall
+    # inside it rather than one past the end.
+    edges = np.concatenate([edges, edges[-1:] + 1]) if edges.size else edges
+    return TextMap(
+        height=filled, px_per_line=px,
+        rows=np.asarray(rows, dtype=np.int64),
+        indent=np.asarray(indent, dtype=np.int64),
+        length=np.asarray(length, dtype=np.int64),
+        severity=np.asarray(sev, dtype=np.int64),
+        cont=np.asarray(cont, dtype=bool),
+        times=np.maximum.accumulate(edges),
+    )
 
 
 class Overview:
@@ -250,11 +404,20 @@ class Overview:
 
     def minimap(self, height: int) -> Strip:
         """
-        The row-proportional strip (SPEC 8.3, FR-32).
+        The row-proportional strip -- SPEC 8.3's **Fit** zoom (FR-32).
 
-        Compressed overview of the whole merged stream: pixel `p` covers an
-        equal share of the *rows*, so the strip is a scrollbar you can read.
-        Scrolling is linear in it, which is exactly what the timeline is not.
+        The whole merged stream compressed into the strip's height: pixel `p`
+        covers an equal share of the *rows*, so the strip is a scrollbar you
+        can read and scrolling is linear in it, which is exactly what the
+        timeline is not.
+
+        No longer the default. At M8a the minimap became a text map at a fixed
+        zoom (`textmap`), because compressing a million rows into eight hundred
+        pixels gives a severity heat strip rather than a map: a pixel covers
+        more rows than a screenful, so there is no shape in it to read and
+        nothing to scroll. This is kept, and kept reachable from the zoom menu,
+        for the case the compression is the point -- a merge small enough to
+        fit, or a reader who wants the whole stream at a glance.
         """
         height = max(1, int(height))
         key = ("m", height, self._generation())
@@ -284,6 +447,126 @@ class Overview:
                       times=times, rows=rows)
         self._memo[key] = strip
         return strip
+
+    def textmap(self, height: int, *, top_row: int, page_rows: int,
+                px_per_line: int) -> TextMap:
+        """
+        The minimap as a map of the text -- SPEC 8.3 as built at M8a, FR-32.
+
+        A window of display lines around the viewport at a fixed zoom, rather
+        than the whole stream squeezed into the strip. See `TextMap` for what
+        is in it and why, and `minimap` for what this replaced.
+
+        ## Where the window sits
+
+        Centred on the viewport and clamped at both ends of the merge: the
+        spare capacity above and below is split evenly, so the viewport box
+        sits in the middle of the strip while there is log on both sides of it
+        and slides to the top or the bottom when there is not. That is the
+        behaviour of every editor minimap, and the reason is that a window
+        which moved only when the box reached an edge would make the strip look
+        frozen for most of a scroll and then jump.
+
+        The walk measures entries either side of the viewport, which costs one
+        `session.rows` call per 64 of them and a split of each -- a few hundred
+        entries at the zooms the UI offers, served out of the session's text
+        cache on every frame after the first. Memoised like the aggregations,
+        so a repaint that moved nothing is a blit.
+        """
+        height = max(1, int(height))
+        px = max(1, int(px_per_line))
+        top_row = max(0, int(top_row))
+        page_rows = max(1, int(page_rows))
+        key = ("x", height, px, top_row, page_rows, self._generation())
+        got = self._memo.get(key)
+        if got is not None:
+            return got
+
+        capacity = max(1, height // px)
+        total = self.session.total_rows
+        if not total:
+            got = _empty_textmap(height, px)
+            self._memo[key] = got
+            return got
+
+        page_lines = self._lines_in(top_row, min(page_rows, capacity), capacity)
+        above = max(0, (capacity - page_lines) // 2)
+        start, skip = self._back_from(top_row, above)
+        got = self._gather(start, skip, capacity, height, px)
+        self._memo[key] = got
+        return got
+
+    def _lines_in(self, start: int, rows: int, cap: int) -> int:
+        """Display lines of `rows` entries from `start`, counted up to `cap`."""
+        lines = 0
+        for row in self.session.rows(start, rows):
+            lines += len(display_lines(row))
+            if lines >= cap:
+                break
+        return lines
+
+    def _back_from(self, top_row: int, lines: int) -> tuple[int, int]:
+        """
+        The entry `lines` display lines above `top_row`, and how many of *its*
+        own lines to drop.
+
+        The pair is what keeps the viewport box where it was put: landing on an
+        entry boundary instead would move the box by up to the height of
+        whatever entry the walk ended inside, which on a stack trace is most of
+        the strip.
+        """
+        if lines <= 0:
+            return (top_row, 0)
+        row = top_row
+        have = 0
+        while row > 0:
+            start = max(0, row - TEXTMAP_CHUNK)
+            got = self.session.rows(start, row - start)
+            if not got:
+                break
+            for r in reversed(got):
+                have += len(display_lines(r))
+                if have >= lines:
+                    return (r.row, have - lines)
+            row = start
+        # Ran out of log above the viewport, so the window starts at the start
+        # of the merge and the box sits wherever in the strip it really is.
+        return (0, 0)
+
+    def _gather(self, start: int, skip: int, capacity: int, height: int,
+                px: int) -> TextMap:
+        """Measure forward from `(start, skip)` until the strip is full."""
+        rows: list[int] = []
+        indent: list[int] = []
+        length: list[int] = []
+        sev: list[int] = []
+        cont: list[bool] = []
+        times: list[int] = []
+
+        at = start
+        total = self.session.total_rows
+        while len(rows) < capacity and at < total:
+            got = self.session.rows(at, TEXTMAP_CHUNK)
+            if not got:
+                break
+            for r in got:
+                lines = display_lines(r)
+                shape = shape_of(lines)
+                first = skip if r.row == start else 0
+                skip = 0
+                for i in range(first, shape.lines):
+                    rows.append(r.row)
+                    indent.append(int(shape.indent[i]))
+                    length.append(int(shape.length[i]))
+                    sev.append(r.severity)
+                    cont.append(i > 0)
+                    times.append(r.ts)
+                    if len(rows) >= capacity:
+                        break
+                if len(rows) >= capacity:
+                    break
+            at = got[-1].row + 1
+        return _textmap(height, px, rows, indent, length, sev, cont, times)
 
     # ------------------------------------------------------------------
     # seeking (FR-32, FR-33)
@@ -340,14 +623,29 @@ class StripTheme:
 
     density: tuple[int, int, int] = (0x8a, 0x94, 0xa3)
     """
-    The timeline's single colour.
+    What ordinary traffic is drawn as **on the timeline**.
 
-    Deliberately a neutral grey and not a member of the severity ramp. The two
-    strips sit side by side, and when both were drawn as stacked severity bands
-    they read as two copies of one thing -- which they nearly were, because the
-    minimap's bar length cannot vary. One saturated colour map next to one
-    monochrome bar chart tells a reader at a glance that they are being shown
-    two different quantities.
+    A neutral grey, deliberately not a member of the severity ramp, and
+    deliberately brighter than `ORDINARY`: on this strip the quiet classes are
+    the measurement rather than the background to it, because the length of the
+    grey is how much was logged in that slice of time. See `_density_lut`.
+
+    It was this strip's only colour until M8a, when the minimap stopped being a
+    severity ramp and the case for keeping severity off the timeline expired --
+    `render_density_rgba` has that argument in full.
+    """
+
+    text: tuple[int, int, int] = (0x55, 0x5d, 0x6b)
+    """
+    What an ordinary line is drawn as **on the text map**.
+
+    Brighter than `ORDINARY` and dimmer than the severity colours, which is the
+    middle the map needs and neither other strip did. On the old compressed
+    minimap the quiet classes were a band to be pushed into the background,
+    because they were most of its width and carried nothing. On a text map they
+    are the *text*: their length and indentation is the shape the strip exists
+    to show, so they have to be legible on their own while still losing to a
+    WARNING beside them.
     """
 
 
@@ -549,22 +847,33 @@ def render_rgba(strip: Strip, width: int, *, theme: StripTheme | None = None,
         return buf
 
     widths = widths_for(strip.counts, width, fill=fill)
+    np.take(_lut(theme), _runs(widths, width), axis=0, out=buf)
+    return buf
 
-    # Nine runs a row: one per severity class, then the background that fills
-    # out the rest of the width. `counts` may be zero for any of them, which is
-    # what makes a run-length encoding right here -- an absent class is a run
-    # of length nought and needs no special case.
-    #
-    # `widths` is indexed by class, 0..7 ascending; the runs are emitted in the
-    # reverse of that, so CRITICAL is the leftmost band. See `_RUN_CLASSES`.
+
+def _runs(widths: np.ndarray, width: int) -> np.ndarray:
+    """
+    The class owning each pixel, as `(height, width)` palette rows.
+
+    Nine runs a row: one per severity class, then the background that fills out
+    the rest of the width. A width may be zero for any of them, which is what
+    makes a run-length encoding right here -- an absent class is a run of length
+    nought and needs no special case.
+
+    `widths` is indexed by class, 0..7 ascending; the runs are emitted in the
+    reverse of that, so CRITICAL is the leftmost band. See `_RUN_CLASSES`.
+
+    Shared by both strips, which is what keeps the one claim SPEC 8 makes about
+    them true of each: a repaint is `np.repeat`, `np.take` and a `drawImage`,
+    whatever the strip encodes. They differ in the widths they hand in and the
+    palette they are coloured through, and in nothing else.
+    """
+    height = widths.shape[0]
     counts = np.empty((height, CLASSES + 1), dtype=np.int64)
     counts[:, :CLASSES] = widths[:, ::-1]
     counts[:, CLASSES] = width - widths.sum(axis=1)
-
-    classes = np.repeat(np.tile(_RUN_CLASSES, height),
-                        counts.ravel()).reshape(height, width)
-    np.take(_lut(theme), classes, axis=0, out=buf)
-    return buf
+    return np.repeat(np.tile(_RUN_CLASSES, height),
+                     counts.ravel()).reshape(height, width)
 
 
 _RUN_CLASSES = np.array([*range(CLASSES - 1, -1, -1), CLASSES], dtype=np.uint8)
@@ -610,31 +919,66 @@ def _lut(theme: StripTheme) -> np.ndarray:
     return lut
 
 
+def _density_lut(theme: StripTheme) -> np.ndarray:
+    """
+    `_lut` with the quiet classes in the timeline's own grey.
+
+    The one difference between the two strips' palettes, and the reason it is
+    not simply `_lut`: below `palette.COLOUR_FROM` the severity palette uses
+    `ORDINARY`, a grey a shade above the background, because on the minimap
+    those classes are most of the strip and have to recede. On the timeline the
+    same pixels *are* the measurement -- the length of the grey bar is how much
+    was logged in that slice of time -- so they are drawn in
+    `StripTheme.density`, which is bright enough to read as a bar. Dimming them
+    here would make a quiet-but-busy minute look like an idle one, which is the
+    single distinction this strip exists to draw.
+    """
+    lut = _lut(theme)
+    for level in range(CLASSES):
+        if not palette.is_loud(level):
+            lut[level, 0:3] = theme.density
+    return lut
+
+
 def render_density_rgba(strip: Strip, width: int, *,
                         theme: StripTheme | None = None) -> np.ndarray:
     """
-    The timeline: entries per time bucket, as a plain bar chart.
+    The timeline: how many entries fall in each slice of time, and how bad.
 
-    One colour, left-justified, bar length proportional to how many entries
-    fall in that pixel's slice of wall-clock time. No severity, by design.
+    A left-justified bar whose **length** is the entries in that pixel's slice
+    of wall-clock time against the busiest slice, divided along its length by
+    what is in it: WARNING, ERROR and CRITICAL in the palette's own colours,
+    everything below `palette.COLOUR_FROM` in the timeline's neutral grey. Two
+    quantities, one on each axis of the mark -- length for *how much*, colour
+    for *how bad* -- which is what FR-33 asked for.
 
-    ## Why this is not the minimap's encoding
+    ## Amended at M8a. This strip was monochrome, and the reason has expired
 
-    Both strips originally drew stacked severity bands scaled by density, and
-    side by side they were nearly indistinguishable -- for a reason worth
-    writing down rather than restyling around. The minimap's axis is **rows**,
-    so every pixel holds the same number of entries by construction and its bar
-    length *cannot vary*. All its information is in the colour mix. The
-    timeline's axis is **time**, so its bar length is the only thing that
-    varies interestingly, and severity shading on top of it is a second
-    variable competing with the one the strip exists to show.
+    SPEC 8.2 decided at M5 that severity would not appear here at all, and the
+    argument was sound at the time: both strips were stacked severity ramps
+    scaled by density, and side by side they read as two copies of one thing.
+    They nearly were. The minimap's axis was **rows**, so every pixel held the
+    same number of entries by construction and its bar length could not vary --
+    all of its information was in the colour mix, which is also all of what a
+    coloured timeline would have shown.
 
-    So they are split: the minimap is a full-width colour map of what kind of
-    entries are where, and the timeline is a monochrome bar chart of how many
-    there are when. Each encodes one thing, and the two are legible apart.
+    The minimap is now a text map at a fixed zoom (`render_textmap_rgba`): it
+    shows the shape of the lines and scrolls with the view, and it is no longer
+    a severity ramp of anything. So the thing colour here would have duplicated
+    does not exist any more, and the duplication argument goes with it. What is
+    left is a strip with 64 pixels of width carrying one variable while the
+    counts for the second were already read, aggregated and thrown away at
+    paint time.
 
-    Severity has not been lost from the overview -- it is on the minimap, which
-    is also the strip you scroll with.
+    `widths_for` does the division, so this inherits `MIN_MARK_PX` as well:
+    one ERROR in a minute of a hundred thousand INFO lines still gets two
+    pixels of the bar, funded from the grey beside it. On this strip that rule
+    matters more than on the one it was written for -- a burst *and* an error
+    in the same minute is exactly the pixel a reader is hunting for.
+
+    `band_widths`' `BAR_MIN_PX` still decides the length, so idle time stays
+    blank and a quiet minute stays visible as a sliver. Those two are what the
+    strip must not lose, and neither is touched by the colour.
     """
     theme = theme or StripTheme()
     height = strip.height
@@ -644,17 +988,127 @@ def render_density_rgba(strip: Strip, width: int, *,
         buf[..., 3] = 255
         return buf
 
-    band = band_widths(strip.totals, width)
-    # Two runs a row -- the bar, then the background -- which is the same
-    # run-length blit as `render_rgba` with a palette of two.
-    counts = np.empty((height, 2), dtype=np.int64)
-    counts[:, 0] = band
-    counts[:, 1] = width - band
-    lut = np.array([[*theme.density, 255], [*theme.background, 255]],
-                   dtype=np.uint8)
-    classes = np.repeat(np.tile(np.array([0, 1], dtype=np.uint8), height),
-                        counts.ravel()).reshape(height, width)
-    np.take(lut, classes, axis=0, out=buf)
+    # `fill=False`: the band is the density bar, and the composition is divided
+    # along it -- against the minimap, which takes the whole width and divides
+    # that. One call, two strips, see `_runs`.
+    widths = widths_for(strip.counts, width, fill=False)
+    np.take(_density_lut(theme), _runs(widths, width), axis=0, out=buf)
+    return buf
+
+
+TEXTMAP_CHARS_PER_PX = 2
+"""
+Characters of log line per pixel of strip width on the text map.
+
+Two, so a 64-pixel strip maps 128 characters -- past the length of an ordinary
+log line and short of a JSON record, which is the range where a bar's length
+still says something. At one character a pixel nearly every line would clip to
+the full width and the map would be a solid block; at four, a sixty-character
+line and a two-hundred-character one differ by fifteen pixels out of sixty-four
+and the shape goes flat.
+"""
+
+TEXTMAP_BAR_MIN_PX = 1
+"""
+Narrowest bar for a line that has any text on it.
+
+The `BAR_MIN_PX` argument applied to the other map: a blank line inside a stack
+trace has to read as a gap, so a line with nothing on it draws nothing -- which
+means a line with three characters must draw *something*, or the two become the
+same mark.
+"""
+
+CONT_MIX = 0.45
+"""
+How much of a continuation line's colour survives, against the background.
+
+A stack trace comes out as a bright head -- the line with the exception on it,
+in its severity's colour -- over a dimmer block of the same hue. That is one
+mark in two tones rather than two marks, which is what the entry is: the trace
+belongs to the line above it. Turned right down the body would disappear and
+the trace would read as a single error; turned off it would shout as loudly as
+forty separate errors.
+"""
+
+
+def _blend(colour: tuple[int, int, int], onto: tuple[int, int, int],
+           amount: float) -> tuple[int, int, int]:
+    return tuple(int(round(c * amount + o * (1.0 - amount)))
+                 for c, o in zip(colour, onto, strict=True))
+
+
+def _textmap_lut(theme: StripTheme) -> np.ndarray:
+    """
+    `(2 x 9 + 1, 4)` RGBA: a colour per severity, once for an entry's first
+    line and once dimmed for its continuations, then the background.
+
+    Indexed `severity + CLASSES * continuation`, which is why it is laid out
+    this way rather than as two arrays: the class id per line is then one
+    vectorised add, and the whole map is one `np.take` like every other strip.
+    """
+    lut = np.empty((2 * CLASSES + 1, 4), dtype=np.uint8)
+    for level in range(CLASSES):
+        colour = (_rgb(palette.SEVERITY_COLOURS[Severity(level)])
+                  if palette.is_loud(level) else theme.text)
+        lut[level, 0:3] = colour
+        lut[CLASSES + level, 0:3] = _blend(colour, theme.background, CONT_MIX)
+    lut[2 * CLASSES, 0:3] = theme.background
+    lut[:, 3] = 255
+    return lut
+
+
+def render_textmap_rgba(tmap: TextMap, width: int,
+                        theme: StripTheme | None = None) -> np.ndarray:
+    """
+    The text map as a `(height, width, 4)` RGBA buffer, ready to blit.
+
+    One bar per display line: blank where the line is indented, coloured for as
+    long as the line is, background to the right of it. So the strip shows
+    where the text starts and how far it runs -- indentation and line length,
+    which between them are what makes a stack trace, a JSON dump and a quiet
+    stretch of an access log tell themselves apart at a glance.
+
+    Colour is the owning entry's severity, dimmed on continuation lines
+    (`CONT_MIX`), so the map answers "how bad" as well as "what shape" without
+    a second channel: an ERROR trace is a bright line over a dim red block.
+
+    Three runs a line, built with `np.repeat` and coloured with one `np.take`,
+    then each line repeated down `px_per_line` pixel rows. That is the same
+    run-length blit as `render_rgba` -- SPEC 8 says a repaint is a blit, and a
+    map of a few hundred lines must not be the thing that stops being one.
+    """
+    theme = theme or StripTheme()
+    buf = np.empty((max(1, tmap.height), max(1, width), 4), dtype=np.uint8)
+    if width <= 0 or not tmap.lines:
+        buf[..., 0:3] = theme.background
+        buf[..., 3] = 255
+        return buf
+
+    chars = TEXTMAP_CHARS_PER_PX
+    indent = np.clip(tmap.indent // chars, 0, max(0, width - 1))
+    text = tmap.length - tmap.indent
+    bar = np.where(text > 0,
+                   np.maximum(TEXTMAP_BAR_MIN_PX, text // chars), 0)
+    bar = np.minimum(bar, width - indent)
+
+    background = 2 * CLASSES
+    ids = np.empty((tmap.lines, 3), dtype=np.uint8)
+    ids[:, 0] = background
+    ids[:, 1] = (tmap.severity + CLASSES * tmap.cont).astype(np.uint8)
+    ids[:, 2] = background
+    runs = np.empty((tmap.lines, 3), dtype=np.int64)
+    runs[:, 0] = indent
+    runs[:, 1] = bar
+    runs[:, 2] = width - indent - bar
+
+    classes = np.repeat(ids.ravel(), runs.ravel()).reshape(tmap.lines, width)
+    lines = np.take(_textmap_lut(theme), classes, axis=0)
+    rows = np.repeat(lines, tmap.px_per_line, axis=0)[:tmap.height]
+    buf[:rows.shape[0]] = rows
+    if rows.shape[0] < buf.shape[0]:
+        # A window at the end of a short log does not fill the strip.
+        buf[rows.shape[0]:, ..., 0:3] = theme.background
+        buf[rows.shape[0]:, ..., 3] = 255
     return buf
 
 

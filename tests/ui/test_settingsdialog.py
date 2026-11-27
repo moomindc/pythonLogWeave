@@ -23,11 +23,15 @@ import pytest
 pytest.importorskip("PySide6", reason="GUI layer; the engine job installs no Qt")
 
 import numpy as np  # noqa: E402
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import QMetaMethod, Qt  # noqa: E402
 from PySide6.QtGui import QImage  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDialogButtonBox  # noqa: E402
 
-from logweave.highlight import USER_SET, default_group  # noqa: E402
+from logweave.highlight import (  # noqa: E402
+    USER_SET,
+    default_group,
+    toml_io,  # noqa: E402
+)
 from logweave.highlight.rules import HighlightRule  # noqa: E402
 from logweave.index.severity import Severity  # noqa: E402
 from logweave.session import Session  # noqa: E402
@@ -536,3 +540,189 @@ def test_a_hand_corrupted_rule_store_is_reported_not_fatal(app):
         win.follow.stop()
         win.session.close()
         win.deleteLater()
+
+
+# ---------------------------------------------------------------------------
+# sharing a rule set (SPEC 10.1, 12.3)
+# ---------------------------------------------------------------------------
+
+
+def test_export_writes_a_file_the_reader_can_import_back(app, tmp_path):
+    """The round trip that makes the feature a feature rather than two halves."""
+    p = page()
+    p.add_rule(a_rule(name="mine", pattern="x"))
+    p.export_to(tmp_path / "set.toml")
+
+    fresh = page()
+    fresh.import_from(tmp_path / "set.toml")
+    assert [r.name for r in fresh.rules] == ["mine"]
+
+
+def test_export_carries_edits_that_have_not_been_applied_yet(app, tmp_path):
+    """
+    The dialog is where rules are made, so having to OK before sharing would
+    mean a set could not be written in the visit it was composed in.
+    """
+    p = page()
+    p.add_rule(a_rule(name="justtyped", pattern="y"))
+    p.export_to(tmp_path / "set.toml")
+    rules, notes = toml_io.load(tmp_path / "set.toml")
+    assert notes == []
+    assert [r.name for r in rules] == ["justtyped"]
+
+
+def test_import_adds_to_the_readers_rules_rather_than_replacing_them(app,
+                                                                    tmp_path):
+    """
+    A colleague's file is nearly always *more* rules, not a different set of
+    them, so replacing would make importing the wrong file cost work that
+    cannot be got back.
+    """
+    toml_io.save([a_rule(name="theirs", pattern="t")], tmp_path / "set.toml")
+    p = page()
+    p.add_rule(a_rule(name="ours", pattern="o"))
+    p.import_from(tmp_path / "set.toml")
+    assert [r.name for r in p.rules] == ["ours", "theirs"]
+
+
+def test_import_leaves_the_group_alone_so_cancel_still_undoes_it(app, tmp_path):
+    """
+    Import edits the page's working copy, which is what makes it safe to do
+    before OK: Cancel discards the page and the group never saw the rules.
+    """
+    toml_io.save([a_rule(name="theirs", pattern="t")], tmp_path / "set.toml")
+    group = default_group()
+    p = HighlightPage(group)
+    p.import_from(tmp_path / "set.toml")
+    assert [r.name for r in p.rules] == ["theirs"]
+    assert not group.sets[USER_SET].rules
+
+
+def test_import_skips_a_name_the_reader_already_has_and_says_so(app, tmp_path):
+    """
+    Names are the handle `remove`, `replace_rule` and `set_enabled` all take,
+    so two rules sharing one would make an edit land on whichever came first.
+    Renaming a colleague's rule instead would break the table they review
+    against, so it is skipped and reported.
+    """
+    toml_io.save([a_rule(name="clash", pattern="theirs"),
+                  a_rule(name="new", pattern="n")], tmp_path / "set.toml")
+    p = page()
+    p.add_rule(a_rule(name="clash", pattern="ours"))
+    notes = p.import_from(tmp_path / "set.toml")
+
+    assert [r.name for r in p.rules] == ["clash", "new"]
+    assert [r.pattern for r in p.rules if r.name == "clash"] == ["ours"]
+    assert any("clash" in n and "skipped" in n for n in notes), notes
+
+
+def test_import_switches_the_readers_rules_on(app, tmp_path):
+    """Importing rules and leaving them off would read as the import failing."""
+    toml_io.save([a_rule(name="theirs", pattern="t")], tmp_path / "set.toml")
+    p = page()
+    p.user_box.setChecked(False)
+    p.import_from(tmp_path / "set.toml")
+    assert p.user_box.isChecked()
+    assert USER_SET in p.active_sets()
+
+
+def test_importing_nothing_does_not_switch_the_rules_on(app, tmp_path):
+    """
+    The switch follows rules actually arriving. Flipping it for a file that
+    turned out to be empty would be a change the reader did not ask for.
+    """
+    (tmp_path / "empty.toml").write_text("format_version = 1\n",
+                                         encoding="utf-8")
+    p = page()
+    p.user_box.setChecked(False)
+    p.import_from(tmp_path / "empty.toml")
+    assert not p.user_box.isChecked()
+
+
+def test_import_keeps_the_good_rules_when_one_is_unreadable(app, tmp_path):
+    """One bad regex in a shared file must not cost the rest."""
+    (tmp_path / "set.toml").write_text(
+        'format_version = 1\n'
+        '[[rule]]\nname = "good"\npattern = "x"\n'
+        '[[rule]]\nname = "bad"\npattern = "("\nis_regex = true\n',
+        encoding="utf-8")
+    p = page()
+    notes = p.import_from(tmp_path / "set.toml")
+    assert [r.name for r in p.rules] == ["good"]
+    assert any("bad" in n for n in notes), notes
+
+
+def test_an_unreadable_file_reports_and_changes_nothing(app, tmp_path):
+    p = page()
+    p.add_rule(a_rule(name="mine", pattern="x"))
+    notes = p.import_from(tmp_path / "nope.toml")
+    assert [r.name for r in p.rules] == ["mine"]
+    assert notes and "nope.toml" in notes[0]
+    assert p.io_status.isVisibleTo(p)
+
+
+def test_an_export_that_cannot_be_written_is_reported_not_raised(app, tmp_path):
+    """
+    Export runs from a file dialog, so a target the reader cannot write to is
+    an ordinary outcome of picking the wrong place.
+    """
+    p = page()
+    p.add_rule(a_rule(name="mine", pattern="x"))
+    notes = p.export_to(tmp_path / "no-such-dir" / "set.toml")
+    assert notes
+    assert "export failed" in p.io_status.text()
+
+
+def test_the_report_names_every_dropped_rule_rather_than_counting_them(
+        app, tmp_path):
+    """
+    The value of the defensive reader is the reason it gives. A count sends
+    the reader back to the file with nothing to look for.
+    """
+    (tmp_path / "set.toml").write_text(
+        'format_version = 1\n'
+        '[[rule]]\nname = "alpha"\npattern = "("\nis_regex = true\n'
+        '[[rule]]\nname = "beta"\npattern = ")"\nis_regex = true\n',
+        encoding="utf-8")
+    p = page()
+    p.import_from(tmp_path / "set.toml")
+    assert "alpha" in p.io_status.text()
+    assert "beta" in p.io_status.text()
+
+
+def test_the_report_says_which_set_arrived_when_the_file_names_itself(
+        app, tmp_path):
+    toml_io.save([a_rule(name="theirs", pattern="t")], tmp_path / "set.toml",
+                 name="Gateway triage")
+    p = page()
+    p.import_from(tmp_path / "set.toml")
+    assert "Gateway triage" in p.io_status.text()
+
+
+def test_the_report_counts_one_rule_in_the_singular(app, tmp_path):
+    p = page()
+    p.add_rule(a_rule(name="only", pattern="x"))
+    p.export_to(tmp_path / "set.toml")
+    assert "1 rule to" in p.io_status.text()
+    p.add_rule(a_rule(name="second", pattern="y"))
+    p.export_to(tmp_path / "set.toml")
+    assert "2 rules to" in p.io_status.text()
+
+
+def test_the_share_buttons_are_on_the_page_and_wired(app):
+    """
+    Connected, not merely present. The work is in `import_from`/`export_to` so
+    the tests above need no modal dialog, which leaves exactly one thing those
+    tests cannot see: whether the buttons reach it.
+    """
+    p = page()
+    assert p.import_btn.isEnabled() and p.export_btn.isEnabled()
+    for btn in (p.import_btn, p.export_btn):
+        clicked = QMetaMethod.fromSignal(btn.clicked)
+        assert btn.isSignalConnected(clicked), btn.text()
+
+
+def test_the_status_line_stays_hidden_until_something_happens(app):
+    p = page()
+    assert not p.io_status.isVisibleTo(p)
+    assert p.io_notes == []

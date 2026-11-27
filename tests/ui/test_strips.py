@@ -26,10 +26,15 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from logweave.index.severity import Severity  # noqa: E402
 from logweave.session import Session  # noqa: E402
-from logweave.session.overview import StripTheme  # noqa: E402
+from logweave.session.overview import Strip, StripTheme, TextMap  # noqa: E402
 from logweave.ui import settings, theme  # noqa: E402
 from logweave.ui.mainwindow import MainWindow  # noqa: E402
-from logweave.ui.strips import MinimapStrip, TimelineStrip  # noqa: E402
+from logweave.ui.strips import (  # noqa: E402
+    FIT,
+    ZOOM_MAX,
+    MinimapStrip,
+    TimelineStrip,
+)
 
 HEIGHT = 400
 
@@ -51,6 +56,38 @@ def gapped(tmp_path) -> Path:
             fh.write(f"2026-10-04 {h:02d}:{rem // 60:02d}:{rem % 60:02d}"
                      f".000000 {level} line {sec}\n")
     return path
+
+
+@pytest.fixture
+def traced(tmp_path) -> Path:
+    """
+    A log with a Java stack trace in it -- continuation lines under one clock
+    reading, which is the shape M8a's minimap exists to show.
+    """
+    path = tmp_path / "traced.log"
+    lines = []
+    for sec in range(200):
+        stamp = f"2026-10-04 11:{sec // 60:02d}:{sec % 60:02d}.000000"
+        if sec == 100:
+            lines.append(f"{stamp} ERROR order 55 failed")
+            lines.append("java.lang.IllegalStateException: pool exhausted")
+            lines += [
+                f"\tat com.example.Thing{f}.handle(Thing{f}.java:{41 + f})"
+                for f in range(14)
+            ]
+            lines.append("\t... 28 more")
+        else:
+            lines.append(f"{stamp} INFO request {sec} handled")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def trace_session(traced):
+    s = Session(use_cache=False)
+    s.add_files([traced])
+    yield s
+    s.close()
 
 
 @pytest.fixture
@@ -88,14 +125,20 @@ def click(widget, y: int, *, buttons=Qt.MouseButton.NoButton):
 # painting
 # ---------------------------------------------------------------------------
 
-def test_a_strip_paints_the_buffer_it_was_given(app, session):
+def fitted(strip):
+    """The pre-M8a whole-stream minimap, which is now a zoom (`strips.FIT`)."""
+    strip.set_px_per_line(FIT)
+    return strip
+
+
+def test_a_fitted_strip_paints_the_buffer_it_was_given(app, session):
     """
     The blit reached the widget. Asserted by finding the palette colour the
     data says should be there, which is the same thing the pixel tests assert
     on the buffer -- so a failure here is the `QImage` wrapping and nothing
     else.
     """
-    strip = shown(MinimapStrip(session))
+    strip = fitted(shown(MinimapStrip(session)))
     # The viewport box is drawn over the bands and spans the full width, so it
     # is pushed to the bottom before a band is sampled near the top. Picking a
     # pixel without doing that found the box's own outline colour and read like
@@ -112,6 +155,65 @@ def test_a_strip_paints_the_buffer_it_was_given(app, session):
     totals = session.overview.minimap(HEIGHT).totals
     busiest = int(np.argmax(totals[: HEIGHT // 2]))
     assert (img.pixel(0, busiest) & 0xFFFFFF) == want
+    strip.deleteLater()
+
+
+def test_the_text_map_paints_the_lines_it_measured(app, session):
+    """
+    M8a's default: a bar per display line, as long as the line is.
+
+    Through the widget rather than the buffer, so what is checked here is the
+    `QImage` wrapping -- that a line the map says has text on it is not
+    background on the screen, and that the strip really is drawn at the zoom it
+    was asked for.
+    """
+    strip = shown(MinimapStrip(session))
+    assert not strip.fitted
+    assert strip.px_per_line == theme.MINIMAP_PX_PER_LINE
+    strip.set_viewport(0, 10)
+    img = render(strip)
+
+    tmap = strip.strip(HEIGHT)
+    assert tmap.lines > 0
+    bg = QColor(*StripTheme().background).rgb() & 0xFFFFFF
+
+    # A line well below the viewport box, because the box spans the full width
+    # and its outline is drawn *at x=0* -- sampling the left edge inside it
+    # finds the box and reads like a map that drew every line.
+    line = tmap.lines - 2
+    y = line * tmap.px_per_line
+    assert int(tmap.length[line]) > 8, "want a line with some text on it"
+    assert (img.pixel(2, y) & 0xFFFFFF) != bg, "a line with text drew nothing"
+    assert (img.pixel(theme.STRIP_WIDTH - 3, y) & 0xFFFFFF) == bg, \
+        "the bar is as long as the line, not the strip"
+    # Every pixel row of that line is the same colour: the zoom is a repeat.
+    for dy in range(tmap.px_per_line):
+        assert img.pixel(2, y) == img.pixel(2, y + dy)
+    strip.deleteLater()
+
+
+def test_the_text_map_dims_a_continuation_line(app, trace_session):
+    """
+    A stack trace is one mark in two tones -- a bright head over a dimmer
+    block of the same hue -- because the trace belongs to the line above it.
+    """
+    session = trace_session
+    strip = shown(MinimapStrip(session))
+    row = next(r for r in session.rows(0, session.total_rows)
+               if r.multiline and "\n" in r.text)
+    strip.set_viewport(row.row, 40)
+    tmap = strip.strip(HEIGHT)
+    img = render(strip)
+
+    body = int(np.argmax(tmap.cont))
+    assert bool(tmap.cont[body]), "no continuation line in the window"
+    head = body - 1
+    assert not bool(tmap.cont[head])
+    assert tmap.rows[head] == tmap.rows[body], "same entry"
+    # x=2, not x=0: the viewport box's outline is drawn at the left edge and
+    # both of these lines are inside it.
+    assert img.pixel(2, head * tmap.px_per_line) != \
+        img.pixel(2, body * tmap.px_per_line)
     strip.deleteLater()
 
 
@@ -154,18 +256,42 @@ def test_the_pixel_buffer_is_kept_alive_for_the_image_over_it(app, session):
     strip.deleteLater()
 
 
-def test_a_scroll_does_not_rebuild_the_buffer(app, session):
+def test_a_scroll_does_not_rebuild_an_aggregated_buffer(app, session):
     """
-    The memo reaching the widget, which is what keeps the strips off the frame
-    budget during a scroll: what moves is the viewport box, and the aggregation
-    underneath it has not changed.
+    The memo reaching the widget, which is what keeps the aggregating strips
+    off the frame budget during a scroll: what moves is the viewport box, and
+    the aggregation underneath it has not changed.
+
+    True of the timeline and of the fitted minimap. It is deliberately **not**
+    true of the text map -- see the next test.
+    """
+    for strip in (fitted(shown(MinimapStrip(session))),
+                  shown(TimelineStrip(session))):
+        render(strip)
+        first = strip._buffer
+        strip.set_viewport(500, 60)
+        render(strip)
+        assert strip._buffer is first, "re-aggregated for a box that moved"
+        strip.deleteLater()
+
+
+def test_a_scroll_does_rebuild_the_text_map(app, session):
+    """
+    The one place M8a gives up the "a scroll is a blit" property, and it has to:
+    on a text map the viewport decides *what is shown*, not just where the box
+    is, so a strip that reused its buffer would show the wrong part of the log.
+
+    What is kept is the memo: a repaint that did not move reuses everything.
     """
     strip = shown(MinimapStrip(session))
     render(strip)
     first = strip._buffer
+    render(strip)
+    assert strip._buffer is first, "a repaint that moved nothing re-aggregated"
+
     strip.set_viewport(500, 60)
     render(strip)
-    assert strip._buffer is first, "re-aggregated for a box that moved"
+    assert strip._buffer is not first
     strip.deleteLater()
 
 
@@ -176,6 +302,28 @@ def test_a_refresh_does_rebuild_the_buffer(app, session):
     strip.refresh()
     render(strip)
     assert strip._buffer is not first
+    strip.deleteLater()
+
+
+def test_the_zoom_changes_what_the_strip_is(app, session):
+    """
+    `FIT` is the zero of the zoom scale, not a mode beside it (SPEC 8.3).
+    """
+    strip = shown(MinimapStrip(session))
+    strip.set_viewport(0, 40)
+    assert isinstance(strip.strip(HEIGHT), TextMap)
+
+    strip.set_px_per_line(FIT)
+    assert strip.fitted
+    assert isinstance(strip.strip(HEIGHT), Strip)
+
+    strip.set_px_per_line(2)
+    assert not strip.fitted
+    assert strip.strip(HEIGHT).px_per_line == 2
+    # Half the pixels a line, so twice the lines in the same strip.
+    assert strip.strip(HEIGHT).lines > MinimapStrip(session).px_per_line
+    strip.set_px_per_line(999)
+    assert strip.px_per_line == ZOOM_MAX, "clamped, not trusted"
     strip.deleteLater()
 
 
@@ -213,8 +361,8 @@ def test_the_viewport_box_is_never_narrower_than_two_pixels(app, session):
 # the mouse (FR-32, FR-33)
 # ---------------------------------------------------------------------------
 
-def test_a_minimap_click_asks_for_the_row_that_pixel_covers(app, session):
-    strip = shown(MinimapStrip(session))
+def test_a_fitted_click_asks_for_the_row_that_pixel_covers(app, session):
+    strip = fitted(shown(MinimapStrip(session)))
     strip.set_viewport(0, 60)
     got = []
     strip.rowSought.connect(got.append)
@@ -225,6 +373,24 @@ def test_a_minimap_click_asks_for_the_row_that_pixel_covers(app, session):
     # above a mark than a top-aligned seek would show.
     expected = session.overview.row_at_pixel(HEIGHT // 2, HEIGHT)
     assert got[0] == max(0, expected - 30)
+    strip.deleteLater()
+
+
+def test_a_text_map_click_asks_for_the_row_that_line_belongs_to(app, session):
+    """
+    The row the pixel was *drawn from*, which on a text map means the entry the
+    line under the cursor belongs to -- so clicking the body of a stack trace
+    takes you to the trace and not to a line number nobody can seek to.
+    """
+    strip = shown(MinimapStrip(session))
+    strip.set_viewport(300, 60)
+    got = []
+    strip.rowSought.connect(got.append)
+
+    tmap = strip.strip(HEIGHT)
+    click(strip, HEIGHT // 2)
+    assert got, "no row was sought"
+    assert got[0] == max(0, tmap.row_at_pixel(HEIGHT // 2) - 30)
     strip.deleteLater()
 
 
@@ -409,11 +575,16 @@ def test_a_find_layer_gets_the_rightmost_gutter_column(app, session):
     from logweave.session.marks import MarkLayer
 
     strip = shown(MinimapStrip(session))
-    lo, hi = session.time_span()
+    lo, _hi = session.time_span()
+    # Both marks inside the window the text map is showing. A mark outside it
+    # is correctly invisible -- the map covers a few hundred lines around the
+    # viewport, not the whole merge -- and a test that put the find at the end
+    # of the log would be asserting on a repaint that should not happen.
+    inside = int(session.rows(20, 1)[0].ts)
     rule = MarkLayer(rule="r", colour="#ff0000",
                      times=np.array([lo], dtype=np.int64))
     find = MarkLayer(rule="find", colour=theme.FIND_MARK,
-                     times=np.array([hi], dtype=np.int64))
+                     times=np.array([inside], dtype=np.int64))
 
     strip.set_marks([rule])
     assert strip._gutter_layers() == (rule,)

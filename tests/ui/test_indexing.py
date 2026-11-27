@@ -13,6 +13,7 @@ so they live apart from it.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -236,3 +237,161 @@ def test_the_files_still_open_survive_clearing_the_cache(window, corpus):
     window.clear_cache()
     assert window.session.total_rows == before
     assert [r.text for r in window.session.rows(0, 5)] == [r.text for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# thread lifetime (BACKLOG item 0)
+# ---------------------------------------------------------------------------
+
+class FakeThread:
+    """
+    Stands in for a `QThread` so the lifetime rules can be tested without one.
+
+    Deliberately not a real thread. The bug these guard is about *bookkeeping*
+    -- which threads the window still holds, and whether it can still join them
+    -- and a test built on real threads would measure the scheduler instead and
+    be the flakiest thing in the suite.
+    """
+
+    def __init__(self, stops: bool = True):
+        self.quits = 0
+        self.waits = 0
+        self.stops = stops
+
+    def quit(self):
+        self.quits += 1
+
+    def wait(self, _timeout_ms=0):
+        self.waits += 1
+        return self.stops
+
+
+def test_the_window_can_hold_more_than_one_live_thread(window):
+    """
+    `_indexing_finished` starts the next queued batch, and it can do that
+    before the previous thread has emitted `finished`. A single reference was
+    overwritten at that moment and the old thread was orphaned: still running,
+    still a child of this window, and no longer joinable -- which aborts the
+    process when the window is destroyed.
+    """
+    first, second = FakeThread(), FakeThread()
+    window._threads = [first, second]
+    window._join_thread()
+    assert (first.quits, first.waits) == (1, 1)
+    assert (second.quits, second.waits) == (1, 1), "the second was orphaned"
+    assert window._threads == []
+
+
+def test_a_finished_thread_is_forgotten_without_disturbing_the_others(window):
+    """
+    Removal is by identity, and only the thread that finished. `start` wires
+    `thread.finished -> thread.deleteLater` before this, so by the time the
+    window hears about it the C++ object is already condemned and must not be
+    touched -- only let go of.
+    """
+    first, second = FakeThread(), FakeThread()
+    window._threads = [first, second]
+    window._forget_thread(first)
+    assert window._threads == [second]
+    assert (first.quits, first.waits) == (0, 0), "a condemned thread was used"
+    window._forget_thread(first)                 # idempotent
+    assert window._threads == [second]
+
+
+def test_joining_reports_a_thread_that_will_not_stop(window):
+    """
+    Bounded, and honest when the bound is reached: saying so beats either
+    hanging on it or tearing it down underneath itself.
+    """
+    stubborn = FakeThread(stops=False)
+    window._threads = [stubborn]
+    window._join_thread(timeout_ms=1)
+    assert "did not stop cleanly" in window._status_msg.text()
+    assert window._threads == []
+
+
+def test_finishing_the_worker_does_not_join_the_thread(window, monkeypatch):
+    """
+    The crash this encodes: `QThread::wait` from inside a slot connected to
+    that thread's own worker's `finished` signal raced the thread's teardown of
+    its posted events and aborted the process, with no Qt message and no Python
+    exception. Nothing needs joining there -- `start` already has the thread
+    quit and delete itself.
+    """
+    joined = []
+    monkeypatch.setattr(type(window), "_join_thread",
+                        lambda self, *a, **k: joined.append(True))
+    window._worker = object()
+    result = SimpleNamespace(cancelled=True, files=[])
+    window._indexing_finished(result)
+    assert joined == [], "_indexing_finished must not join the thread"
+    assert window._worker is None
+
+
+def test_a_finished_worker_is_held_until_its_thread_has_stopped(window,
+                                                                monkeypatch):
+    """
+    The access violation this encodes, and the reason it took so long to find.
+
+    `IndexWorker` is built with no parent, so PySide owns its C++ object and
+    deletes it as soon as the last Python reference goes. `_indexing_finished`
+    used to do exactly that -- `self._worker = None` -- on the main thread,
+    while the worker thread was still unwinding the `finished` emission that
+    had invoked the slot. The thread then read freed memory.
+
+    It surfaced as `Windows fatal exception: access violation` with the
+    faulting thread shown as `[QThread]` and `<no Python frame>`: no Python
+    frame anywhere near the cause, which is why probes on the main thread's
+    apparent stack (`Session.add_files`) found nothing for a whole session.
+    """
+    joined = []
+    monkeypatch.setattr(type(window), "_join_thread",
+                        lambda self, *a, **k: joined.append(True))
+    worker = object()
+    window._worker = worker
+    window._threads = [FakeThread()]
+
+    window._indexing_finished(SimpleNamespace(cancelled=True, files=[]))
+
+    assert window._worker is None, "'not indexing' must still read as None"
+    assert worker in window._retired_workers, "the worker was released early"
+
+
+def test_a_retired_worker_is_released_once_no_thread_is_running(window):
+    """
+    Held, but not for ever: once no thread we started is still running, no
+    thread can be inside a retired worker's emission, so keeping them would be
+    a leak that grows with every drop.
+    """
+    thread = FakeThread()
+    window._threads = [thread]
+    window._retired_workers = [object()]
+
+    window._forget_thread(thread)
+    assert window._retired_workers == []
+
+
+def test_a_retired_worker_is_kept_while_another_thread_still_runs(window):
+    """
+    The release is keyed on *no* thread running, not on one finishing: a second
+    batch starts while the first thread may still be alive, and that thread is
+    the one that would read the freed object.
+    """
+    first, second = FakeThread(), FakeThread()
+    worker = object()
+    window._threads = [first, second]
+    window._retired_workers = [worker]
+
+    window._forget_thread(first)
+    assert window._retired_workers == [worker], "released while a thread ran"
+
+    window._forget_thread(second)
+    assert window._retired_workers == []
+
+
+def test_joining_releases_the_retired_workers(window):
+    """A close that joins everything must not leave the workers held."""
+    window._threads = [FakeThread()]
+    window._retired_workers = [object()]
+    window._join_thread()
+    assert window._retired_workers == []

@@ -67,6 +67,17 @@ cached index.
 """
 
 
+FIELD_ORDER = (*_FIELDS, "severity")
+"""
+The order a rule's fields are written in, for the formats that have an order.
+
+JSON does not care -- `dump` sorts its keys -- but TOML is read by people, and
+`name` and `pattern` belong at the top of a `[[rule]]` table where a reviewer
+looks first. Public, and derived from `_FIELDS` rather than written out again,
+so a field added to the schema cannot be silently missing from the shared file.
+"""
+
+
 _DEFAULTS = {f.name: f.default for f in fields(HighlightRule)}
 """
 Each field's shipped default, which is what `dump` leaves out.

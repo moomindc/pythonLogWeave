@@ -15,6 +15,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QDockWidget,
     QFileDialog,
@@ -59,7 +60,8 @@ from .markscan import MarkScanner
 from .mergedview import MergedLogView
 from .reportpanel import ReportPanel
 from .settingsdialog import SettingsDialog, Settled
-from .strips import MinimapStrip, TimelineStrip
+from .skewdialog import SourceOffset, TimeOffsetDialog, format_offset
+from .strips import FIT, ZOOM_MAX, MinimapStrip, TimelineStrip
 
 SWATCH = 10
 
@@ -247,7 +249,13 @@ class MainWindow(QMainWindow):
         self._restore_preferences()
 
         self._worker: IndexWorker | None = None
-        self._thread = None
+        # Every started indexing thread that has not yet finished; see
+        # `_join_thread` for why this is a list and not one slot.
+        self._threads: list = []
+        # Workers whose run is over but whose thread may not be. Held only to
+        # keep PySide from deleting their C++ objects while the threads they
+        # live on are still using them; see `_indexing_finished`.
+        self._retired_workers: list = []
         self._pending: list[Path] = []
         self._queued: list[Path] = []
 
@@ -549,6 +557,7 @@ class MainWindow(QMainWindow):
         # not built.
         self.minimap.setVisible(settings.read_bool(settings.SHOW_MINIMAP, True))
         self.timeline.setVisible(settings.read_bool(settings.SHOW_TIMELINE, True))
+        self.minimap.set_px_per_line(settings.minimap_zoom())
 
         rules, notes = rulestore.load(settings.store().value(settings.USER_RULES))
         self.highlight_group.sets[USER_SET] = Ruleset(rules)
@@ -761,6 +770,9 @@ class MainWindow(QMainWindow):
         width = self.view.lane_width
         for act in self.lane_acts:
             pairs.append((act, act.data() == width))
+        zoom = self.minimap.px_per_line
+        for act in getattr(self, "minimap_zoom_acts", []):
+            pairs.append((act, act.data() == zoom))
         for act, on in pairs:
             if act.isChecked() != on:
                 act.blockSignals(True)
@@ -1313,6 +1325,20 @@ class MainWindow(QMainWindow):
         settings_act.triggered.connect(self.open_settings)
         self.settings_act = settings_act
         edit_menu.addAction(settings_act)
+
+        # Beside Settings rather than inside it (FR-18). The settings dialog is
+        # app-wide preferences and settles plain data with no session in sight,
+        # which is what lets it be built in a test over a bare ruleset; an
+        # offset is a fact about *these* logs, saved in a profile and not in
+        # the preference store. Putting it in that dialog would conflate the
+        # two and hand it a session. Next to it is where someone looks for it.
+        offsets_act = QAction("Time &Offsets…", self)
+        offsets_act.setStatusTip(
+            "Shift any open file's clock, and re-weave the merge (FR-18)")
+        offsets_act.triggered.connect(self.adjust_all_offsets)
+        self.offsets_act = offsets_act
+        edit_menu.addAction(offsets_act)
+
         self.copy_act, self.copy_plain_act = copy_act, copy_plain_act
 
         self._build_search_menu()
@@ -1362,11 +1388,12 @@ class MainWindow(QMainWindow):
         self.minimap_act.setChecked(self.minimap.isVisibleTo(self))
         self.minimap_act.setShortcut("Ctrl+M")
         self.minimap_act.setStatusTip(
-            "Row-proportional overview of the whole merged stream; click or "
-            "drag it to scroll (FR-32)")
+            "Map of the text around where you are reading; click or drag it "
+            "to scroll (FR-32)")
         self.minimap_act.toggled.connect(
             lambda on: self._set_strips_visible(minimap=on))
         view_menu.addAction(self.minimap_act)
+        view_menu.addMenu(self._build_minimap_zoom_menu())
 
         self.timeline_act = QAction("Time&line", self)
         self.timeline_act.setCheckable(True)
@@ -1400,6 +1427,49 @@ class MainWindow(QMainWindow):
         self._build_time_menu(view_menu)
         self._build_lane_menu(view_menu)
         self._build_highlight_menu(view_menu)
+        self._build_help_menu()
+
+    def _build_help_menu(self) -> None:
+        """
+        Help > About (SPEC 16.1).
+
+        It is here for a licence obligation rather than for discoverability:
+        16.1 requires Qt's LGPL text to be reachable *in About*, so About has
+        to exist and has to be findable. Last on the bar, where Windows puts
+        it, and `MenuRole.AboutRole` so a Mac build -- unsupported, but the
+        engine and UI do run there -- moves it into the application menu
+        instead of leaving a stray Help with one item in it.
+        """
+        menu = self.menuBar().addMenu("&Help")
+
+        about_act = QAction("&About LogWeave", self)
+        about_act.setMenuRole(QAction.MenuRole.AboutRole)
+        about_act.setStatusTip(
+            "Version, credits, and the licences LogWeave ships under")
+        about_act.triggered.connect(self.show_about)
+        menu.addAction(about_act)
+
+        qt_act = QAction("About &Qt", self)
+        qt_act.setMenuRole(QAction.MenuRole.AboutQtRole)
+        qt_act.setStatusTip("Qt's own version and licence dialog")
+        qt_act.triggered.connect(QApplication.aboutQt)
+        menu.addAction(qt_act)
+
+        self.about_act, self.about_qt_act = about_act, qt_act
+        self.help_menu = menu
+
+    def show_about(self) -> None:
+        """
+        Open About, importing it here rather than at module scope.
+
+        The dialog reads licence files and resolves the installed dependency
+        set the first time it is built, which is work worth nothing to a window
+        that is never asked for it -- and NFR-12 gives the whole cold start two
+        seconds.
+        """
+        from .aboutdialog import AboutDialog
+
+        AboutDialog(self).exec()
 
     def _build_time_menu(self, view_menu) -> None:
         """
@@ -1606,6 +1676,48 @@ class MainWindow(QMainWindow):
         view_menu.addAction(reset)
         self.zoom_in_act, self.zoom_out_act, self.zoom_reset_act = \
             bigger, smaller, reset
+
+    def _build_minimap_zoom_menu(self) -> QMenu:
+        """
+        SPEC 8.3: how many pixels of minimap a display line gets.
+
+        A submenu under the Minimap item rather than a Ctrl+wheel on the strip,
+        because the strip's wheel has nothing to scroll -- it is driven by the
+        view -- and a reader who has just discovered the map wants to find the
+        zoom where the map is, not by guessing a modifier.
+
+        `Fit` is the pre-M9 strip, the whole merge compressed into the widget's
+        height, and it is in the same radio group as the pixel sizes: it is the
+        zero of this scale, not a mode beside it.
+        """
+        menu = QMenu("Minimap &Zoom", self)
+        self.minimap_zoom_acts = []
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        choices = [(px, f"{px} px per line") for px in range(1, ZOOM_MAX + 1)]
+        choices.append((FIT, "Fit whole log"))
+        for px, label in choices:
+            act = QAction(label, self)
+            act.setCheckable(True)
+            # The zoom lives on the action, like the lane width, so
+            # `_sync_setting_menus` can ask rather than infer it from an index.
+            act.setData(px)
+            act.setChecked(px == self.minimap.px_per_line)
+            act.triggered.connect(
+                lambda _=False, z=px: self._set_minimap_zoom(z))
+            group.addAction(act)
+            menu.addAction(act)
+            self.minimap_zoom_acts.append(act)
+        return menu
+
+    def _set_minimap_zoom(self, px: int) -> None:
+        self.minimap.set_px_per_line(px)
+        settings.write(settings.MINIMAP_ZOOM, int(self.minimap.px_per_line))
+        self._sync_strips()
+        self.statusBar().showMessage(
+            "Minimap fitted to the whole log" if self.minimap.fitted
+            else f"Minimap at {self.minimap.px_per_line} px per line",
+            4000)
 
     def _build_lane_menu(self, view_menu) -> None:
         """
@@ -1859,7 +1971,11 @@ class MainWindow(QMainWindow):
                                    formats=formats)
         self._worker.progress.connect(self._indexing_progress)
         self._worker.finished.connect(self._indexing_finished)
-        self._thread = start(self._worker, self)
+        thread = start(self._worker, self)
+        self._threads.append(thread)
+        # Queued to this thread, and connected after `start`'s own
+        # `thread.finished -> thread.deleteLater`.
+        thread.finished.connect(lambda t=thread: self._forget_thread(t))
 
     def _indexing_progress(self, done: int, total: int, name: str,
                            status: str) -> None:
@@ -1867,8 +1983,39 @@ class MainWindow(QMainWindow):
         self._status_msg.setText(f"indexing {name} ({status})")
 
     def _indexing_finished(self, result) -> None:
+        """
+        The worker is done. **Do not join the thread here.**
+
+        Joining from inside a slot connected to `worker.finished` aborted the
+        process, intermittently and without a Qt message: this runs while the
+        worker thread is still unwinding its own `finished` emission, and
+        `QThread::wait` from there raced the thread's teardown of its posted
+        events -- including the `worker.deleteLater` queued onto it by `start`.
+        It survived two indexing runs and died on the third, which is how it
+        hid: a reordering elsewhere in the window was enough to change which
+        run lost.
+
+        Nothing needs to be joined here anyway. `start` already wires
+        `worker.finished -> thread.quit` and `thread.finished ->
+        thread.deleteLater`, so the thread stops and deletes itself. What this
+        window owes is to keep its reference until the thread has *stopped*
+        (`_forget_thread`), so that a close arriving first still has something
+        to wait on.
+        """
+        # Retired, not dropped. `self._worker = None` here would release the
+        # last *Python* reference to the worker, and the worker has no parent,
+        # so PySide owns its C++ object and deletes it the moment the refcount
+        # reaches zero -- on this thread, the main one, while the worker thread
+        # is still unwinding the very `finished` emission that invoked this
+        # slot. The thread then reads freed memory: an access violation whose
+        # faulting frame is `[QThread]` with no Python frame at all, which is
+        # why instrumenting Python never found it. `start` already wires
+        # `worker.finished -> worker.deleteLater`, which deletes it correctly
+        # on its own thread; the refcount drop was racing that. So the window
+        # holds on until the thread is demonstrably finished.
+        if self._worker is not None:
+            self._retired_workers.append(self._worker)
         self._worker = None
-        self._join_thread()
         self._progress.hide()
         self._cancel_btn.hide()
 
@@ -1899,30 +2046,57 @@ class MainWindow(QMainWindow):
         if queued:
             self._begin_indexing(queued)
 
+    def _forget_thread(self, thread) -> None:
+        """
+        Let go of a thread that has actually finished.
+
+        Keyed on `QThread::finished`, not on the *worker* finishing, and that
+        distinction is the one that matters: `closeEvent` has to join a thread
+        that is still running, because the thread is a child of this window and
+        destroying a running `QThread` aborts the process. So the window may
+        only forget a thread after it has stopped, or the join at close has
+        nothing to wait on.
+
+        `start` wires `thread.finished -> thread.deleteLater` before this, so by
+        the time this runs the C++ object is already condemned. It is removed by
+        identity and never touched.
+        """
+        self._threads = [t for t in self._threads if t is not thread]
+        if not self._threads:
+            # No thread we started is still running, so no thread can be inside
+            # a retired worker's signal emission any more. Safe to let go.
+            self._retired_workers.clear()
+
     def _join_thread(self, timeout_ms: int = 5000) -> None:
         """
-        Wait for the indexing thread to actually exit, then forget it.
+        Wait for every live indexing thread to exit, then forget them.
 
-        Dropping the reference is not enough. The `QThread` is a child of this
-        window, so when the window is destroyed Qt destroys the thread too -- and
+        Dropping the references is not enough. Each `QThread` is a child of this
+        window, so when the window is destroyed Qt destroys them too -- and
         destroying a `QThread` that is still running aborts the process rather
         than raising. It showed up as an intermittent crash *after* a test run
         had passed, which is exactly how a user would meet it: a window that
         crashes as it closes, having done everything right until then.
 
+        **A list rather than one thread**, because `_indexing_finished` starts
+        the next queued batch, and it can do that before the previous thread has
+        emitted `finished`. A single slot was overwritten at that moment and the
+        old thread was orphaned -- still a child of this window, still running,
+        and no longer joinable.
+
         The wait is bounded and, in practice, instantaneous: by the time this
-        runs the worker has already returned from `run()`, so `quit()` only has
+        runs each worker has already returned from `run()`, so `quit()` only has
         to let an idle event loop notice.
         """
-        thread, self._thread = self._thread, None
-        if thread is None:
-            return
-        thread.quit()
-        if not thread.wait(timeout_ms):
-            # It did not stop. Saying so is better than either hanging on it or
-            # tearing it down underneath itself.
-            self._status_msg.setText(
-                "indexing did not stop cleanly; the window may close slowly")
+        threads, self._threads = self._threads, []
+        for thread in threads:
+            thread.quit()
+            if not thread.wait(timeout_ms):
+                # It did not stop. Saying so is better than either hanging on it
+                # or tearing it down underneath itself.
+                self._status_msg.setText(
+                    "indexing did not stop cleanly; the window may close slowly")
+        self._retired_workers.clear()
 
     def cancel_indexing(self) -> None:
         self._queued.clear()
@@ -2495,13 +2669,40 @@ class MainWindow(QMainWindow):
         return "; ".join(bits)
 
     def _source_menu(self, point) -> None:
-        """Right-click on a source: the per-file follow toggle (FR-24)."""
+        """
+        Right-click on a source: per-file follow (FR-24) and offset (FR-18).
+
+        Both are per-file settings with no room on the row itself, and both are
+        reached from the file they are about -- which is the point of a context
+        menu over a tab in a dialog: the file is already identified by the
+        thing that was clicked, so there is nothing to pick from a list and
+        nothing to get wrong.
+        """
+        menu = self.source_menu_for(point)
+        if menu is not None:
+            menu.exec(self.source_list.mapToGlobal(point))
+
+    def source_menu_for(self, point) -> QMenu | None:
+        """
+        The menu for the source under `point`, or `None` if there is no source
+        there -- built but not shown.
+
+        Split out from `_source_menu` so that a test can assert what is on the
+        menu, because **`QMenu.exec` cannot be monkeypatched**. Shiboken's
+        types resolve a C++ method before the type's own Python dict on
+        instance lookup, so `setattr(QMenu, "exec", spy)` is *accepted* --
+        `QMenu.exec is spy` is then True -- and silently bypassed when
+        `menu.exec(...)` is called. The real one is modal, which is the trap
+        SPEC 15.2 caution (5) is about. Patching a *Python* subclass works,
+        which is why `TimeOffsetDialog.exec` can be stubbed and this cannot,
+        and the difference is invisible until something asserts on it.
+        """
         item = self.source_list.itemAt(point)
         if item is None:
-            return
+            return None
         pos = item.data(Qt.ItemDataRole.UserRole)
         if pos is None:
-            return
+            return None
         pos = int(pos)
         source = self.session.sources[pos]
         menu = QMenu(self.source_list)
@@ -2514,7 +2715,118 @@ class MainWindow(QMainWindow):
             "View > Follow New Lines")
         act.toggled.connect(lambda on, p=pos: self._source_follow_toggled(p, on))
         menu.addAction(act)
-        menu.exec(self.source_list.mapToGlobal(point))
+
+        menu.addSeparator()
+        skew = QAction("Adjust &Time Offset…", menu)
+        skew.setStatusTip(
+            f"Shift {source.alias} forwards or backwards in time and re-weave "
+            f"the merge (currently {format_offset(source.meta.skew_us)})")
+        skew.triggered.connect(lambda _c=False, p=pos: self.adjust_offset(p))
+        menu.addAction(skew)
+        if source.meta.skew_us:
+            clear = QAction("Clear Time Offset", menu)
+            clear.setStatusTip(
+                f"Put {source.alias} back on its own clock")
+            clear.triggered.connect(
+                lambda _c=False, p=pos: self._apply_offsets({p: 0}))
+            menu.addAction(clear)
+
+        return menu
+
+    # ------------------------------------------------------------------
+    # per-file clock offsets (FR-18 / D2)
+    # ------------------------------------------------------------------
+
+    def _offset_row(self, pos: int) -> SourceOffset:
+        """One source as `TimeOffsetDialog` wants it: plain data, no session."""
+        s = self.session.sources[pos]
+        return SourceOffset(
+            index=pos,
+            alias=s.alias,
+            colour=s.colour,
+            skew_us=int(s.meta.skew_us),
+            # The file's own earliest timestamp, before any skew, so the
+            # dialog's preview can add the offset it is being asked about and
+            # show where the first line lands.
+            first_us=s.index.time_span()[0] if s.index.n else 0,
+        )
+
+    def adjust_offset(self, pos: int) -> None:
+        """FR-18 for one file, from the dock's right-click."""
+        if not 0 <= pos < len(self.session.sources):
+            return
+        dialog = TimeOffsetDialog([self._offset_row(pos)], self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._apply_offsets(dialog.offsets())
+
+    def adjust_all_offsets(self) -> None:
+        """FR-18 for every open file, from Edit > Time Offsets."""
+        if not self.session.sources:
+            self._status_msg.setText("No logs open")
+            return
+        rows = [self._offset_row(i) for i in range(len(self.session.sources))]
+        dialog = TimeOffsetDialog(rows, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._apply_offsets(dialog.offsets())
+
+    def _apply_offsets(self, offsets: dict[int, int]) -> None:
+        """
+        Re-weave the merge around new offsets -- FR-18.
+
+        On OK rather than on every nudge of a spinner. D2 wants the view
+        re-ordering as the offset is adjusted, and that is right at the sizes
+        the dialog is usually used at -- but a re-weave is a full checkpoint
+        rebuild, which is 12 s on the 20 M-row set until SPEC 6.3's parallel
+        build exists. Holding an arrow down would queue one per step. The
+        dialog's own preview is the live feedback instead, and it costs
+        nothing.
+
+        **Row numbers move when an offset changes and times do not**, so the
+        reader's place is kept in time, exactly as it is across a filter
+        (`_filter_ready`). Shifting one file by an hour in a 10M-row log while
+        reading row 4,000,000 must not leave the view at whatever is now four
+        million rows in.
+
+        Everything derived from the merge order is then put back in step. Each
+        needs a different treatment and the reasons are the ones `_finish_open`
+        gives: the rule marks are keyed on a scan key that already carries
+        every source's skew, so `request` re-runs itself; a find's hits are
+        `(source, entry)` pairs that are still true, so only their row numbers
+        are re-derived; and a filter with a time window in it subtracts the
+        skew when it evaluates (`session.filters`), so that one is genuinely
+        void and is re-asked from the bar.
+        """
+        offsets = {int(i): int(us) for i, us in offsets.items()
+                   if 0 <= int(i) < len(self.session.sources)
+                   and int(us) != int(self.session.sources[int(i)].meta.skew_us)}
+        if not offsets:
+            return
+
+        was = (self.session.row_to_time(self.view.current_row())
+               if self.session.total_rows else None)
+        # One call, not one per source: each is a full checkpoint rebuild and
+        # nothing reads the table in between, so a loop here was eight rebuilds
+        # of one table for a visit that moved eight files (`set_skews`).
+        self.session.set_skews(offsets)
+
+        self.refresh()
+        if was is not None and self.session.total_rows:
+            self.view.scroll_to_time(was)
+            self.view.set_current_row(self.session.time_to_row(was))
+
+        self.marks.request(self.view.highlights.rules)
+        self.finder.relocate()
+        if self.session.is_filtered or self.filterbar.isVisibleTo(self):
+            self._filter_changed(self.filterbar.filter())
+
+        if len(offsets) == 1:
+            pos, us = next(iter(offsets.items()))
+            self._status_msg.setText(
+                f"{self.session.sources[pos].alias} offset "
+                f"{format_offset(us)} -- merge re-woven")
+        else:
+            self._status_msg.setText(
+                f"{len(offsets)} offsets changed -- merge re-woven")
 
     def _alias_of_row(self, row: int) -> str:
         if 0 <= row < len(self.session.sources):

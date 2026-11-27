@@ -21,7 +21,7 @@ from conftest import files_of, index_of
 
 from logweave.index.fileindex import FileIndex
 from logweave.merge import CHECKPOINT, MergeIndex, MergeSource, merge_of
-from logweave.merge.mergeindex import ROW_TIME_ANCHORS
+from logweave.merge.mergeindex import ROW_TIME_ANCHORS, WINDOW_ROWS
 
 US = 1_000_000
 
@@ -262,6 +262,237 @@ def test_setting_the_same_skew_does_not_rebuild():
     before = m.stats.checkpoints
     m.set_skew(0, 0)
     assert m.stats.checkpoints == before
+
+
+def test_several_skews_rebuild_the_checkpoints_once(monkeypatch):
+    """
+    The rebuild is the whole cost of a skew -- a full pass over every timestamp
+    in the set, 2.46 s at 20 M rows -- and nothing reads the table between one
+    source and the next, so n offsets must not cost n of them.
+
+    Counted rather than timed: at the size a unit test can afford, n rebuilds
+    and one are both instant, and what was wrong was the number of passes.
+    """
+    m = merge_of([fake_index([100, 200]), fake_index([150]), fake_index([300])])
+    builds: list[int] = []
+    real = type(m).build_checkpoints
+    monkeypatch.setattr(type(m), "build_checkpoints",
+                        lambda self, *a, **k: (builds.append(1),
+                                               real(self, *a, **k))[1])
+
+    m.set_skews({0: -10, 1: -80, 2: 25})
+    assert len(builds) == 1, f"{len(builds)} rebuilds for three offsets"
+    assert [s.skew_us for s in m.sources] == [-10, -80, 25]
+
+
+def test_several_skews_land_the_same_order_as_one_at_a_time():
+    """
+    The batch is only worth having if it is the same answer. Asserted against
+    the loop it replaces, on the merged order rather than on the skews, because
+    the order is what a reader sees.
+    """
+    stamps = ([100, 200], [150], [300])
+    one_at_a_time = merge_of([fake_index(list(t)) for t in stamps])
+    for source, us in ((0, -10), (1, -80), (2, 25)):
+        one_at_a_time.set_skew(source, us)
+
+    batched = merge_of([fake_index(list(t)) for t in stamps])
+    batched.set_skews({0: -10, 1: -80, 2: 25})
+
+    assert merged_pairs(batched) == merged_pairs(one_at_a_time)
+    assert (batched.materialise().ts.tolist()
+            == one_at_a_time.materialise().ts.tolist())
+
+
+def test_a_batch_of_unchanged_skews_does_not_rebuild(monkeypatch):
+    """
+    The dialog hands over every row it holds, changed or not (FR-18), so
+    "nothing moved" has to be free rather than a rebuild per source.
+    """
+    m = merge_of([fake_index([100, 200]), fake_index([150])])
+    m.set_skews({0: 5, 1: 7})
+    builds: list[int] = []
+    monkeypatch.setattr(type(m), "build_checkpoints",
+                        lambda self, *a, **k: builds.append(1))
+
+    m.set_skews({0: 5, 1: 7})
+    assert builds == []
+
+
+# ---------------------------------------------------------------------------
+# SPEC 6.3: the parallel build, against the sequential one
+# ---------------------------------------------------------------------------
+
+def serial_tables(m: MergeIndex, window: int = WINDOW_ROWS):
+    """
+    The checkpoint tables as the sequential build produced them.
+
+    `_scan` is the sequential merge, kept in the engine because the follow path
+    resumes from a checkpoint with it (SPEC 6.4), which makes it an **oracle
+    that cannot rot**: it is exercised on every append, and it arrives at the
+    answer a completely different way -- reading a fixed number of rows per
+    source and committing only the prefix no unread entry could overtake, where
+    the parallel build cuts the span at timestamps and trusts the cut.
+
+    So this is the real test of SPEC 6.3. Row-for-row agreement between the two
+    is what says the time partition is exact, and it is checked on the shapes
+    that could break it rather than only on a happy path.
+    """
+    k = len(m.sources)
+    rows, tss, curs, arows, atss = m._scan(
+        0, np.zeros(k, dtype=np.int64), m._stride(), window)
+    return (
+        np.asarray(rows, dtype=np.int64),
+        np.asarray(tss, dtype=np.int64),
+        np.vstack(curs) if curs else np.zeros((0, k), dtype=np.int64),
+        np.concatenate(arows) if arows else np.zeros(0, dtype=np.int64),
+        np.concatenate(atss) if atss else np.zeros(0, dtype=np.int64),
+    )
+
+
+def assert_matches_serial(m: MergeIndex, window: int = WINDOW_ROWS) -> None:
+    want = serial_tables(m, window)
+    got = (m._cp_row, m._cp_ts, m._cp_cursors, m._anchor_row, m._anchor_ts)
+    names = ("checkpoint rows", "checkpoint times", "cursors",
+             "anchor rows", "anchor times")
+    for name, a, b in zip(names, got, want, strict=True):
+        assert np.array_equal(a, b), (
+            f"{name} differ from the sequential build:\n"
+            f"  parallel {a!r}\n  serial   {b!r}")
+
+
+SHAPES = {
+    "one source": ([list(range(0, 90_000))], None),
+    "two interleaved": ([list(range(0, 80_000, 2)),
+                         list(range(1, 80_000, 2))], None),
+    "five sources": ([list(range(i, 60_000, 5)) for i in range(5)], None),
+    "one source far later": ([list(range(0, 50_000)),
+                              list(range(10_000_000, 10_020_000))], None),
+    "heavy ties": ([[i // 700 for i in range(40_000)],
+                    [i // 700 for i in range(40_000)]], None),
+    "all one timestamp": ([[5] * 30_000, [5] * 30_000], None),
+    "uneven sizes": ([list(range(0, 100_000)), [7], [9, 11]], None),
+}
+
+
+@pytest.mark.parametrize("shape", list(SHAPES))
+def test_the_parallel_build_matches_the_sequential_one(shape):
+    """
+    Every table, row for row, on the shapes that could break a time cut.
+
+    `heavy ties` and `all one timestamp` are the ones that matter. A boundary
+    is found with `side="left"`, so it lands at the start of a run of equal
+    timestamps and no entry outside a window can interleave with one inside it;
+    get that wrong and a run spanning a cut is merged twice or not at all.
+    `one source far later` covers a file that occupies none of another's span,
+    which is what a sampled cut point has to cope with.
+    """
+    stamps, order = SHAPES[shape]
+    m = merge_of([fake_index(t, order=order) for t in stamps])
+    # A small window so these modest sizes still produce many windows.
+    m.build_checkpoints(window=4096)
+    assert_matches_serial(m, window=4096)
+
+
+def test_the_parallel_build_matches_the_sequential_one_on_the_corpus(
+        corpus, manifests):
+    """The same equality on real logs rather than synthetic timestamps."""
+    man = manifests["basic"]
+    names = [f["name"] for f in man["files"]]
+    m = merge_of([index_of(corpus / "basic" / n) for n in names], names=names)
+    m.build_checkpoints(window=512)
+    assert_matches_serial(m, window=512)
+
+
+def test_the_worker_count_cannot_change_the_answer():
+    """
+    The schedule is not allowed to be visible in the result.
+
+    One thread and eight have to agree, because a window's rows are numbered
+    from `time_to_row` of its own start rather than from what came before it --
+    which is the whole claim SPEC 6.3 makes.
+    """
+    stamps = [list(range(i, 120_000, 3)) for i in range(3)]
+    tables = []
+    for workers in (1, 2, 8):
+        m = merge_of([fake_index(t) for t in stamps])
+        m.build_checkpoints(window=4096, workers=workers)
+        tables.append((m._cp_row.copy(), m._cp_ts.copy(),
+                       m._cp_cursors.copy(), m._anchor_row.copy(),
+                       m._anchor_ts.copy()))
+    for later in tables[1:]:
+        for a, b in zip(tables[0], later, strict=True):
+            assert np.array_equal(a, b)
+
+
+def test_a_disabled_source_leaves_its_cursor_column_alone():
+    """
+    FR-9. A disabled source contributes no rows, so its cursor must stay 0 in
+    every checkpoint -- which the parallel build gets right only because it
+    sizes the cursor table by `len(sources)` and fills by source index, not by
+    position in the active list.
+    """
+    m = merge_of([fake_index(list(range(0, 40_000))),
+                  fake_index(list(range(0, 40_000)))])
+    m.set_enabled(1, False)
+    m.build_checkpoints(window=2048)
+    assert np.all(m._cp_cursors[:, 1] == 0)
+    assert_matches_serial(m, window=2048)
+
+
+def test_a_filtered_merge_builds_in_parallel_too():
+    """
+    SPEC 11.2. A filtered source presents view positions, and a window's start
+    position comes from `search`, which is view-space -- so the cut arithmetic
+    has to be in the same space as the cursors it writes.
+    """
+    keep_a = np.zeros(50_000, dtype=bool)
+    keep_a[::3] = True
+    keep_b = np.zeros(50_000, dtype=bool)
+    keep_b[1::7] = True
+    m = merge_of([fake_index(list(range(0, 100_000, 2))),
+                  fake_index(list(range(1, 100_000, 2)))])
+    f = m.filtered([keep_a, keep_b])
+    f.build_checkpoints(window=2048)
+    assert f.total == int(keep_a.sum() + keep_b.sum())
+    assert_matches_serial(f, window=2048)
+
+
+def test_skewed_sources_build_in_parallel():
+    """
+    D2 / FR-18. The cut points are skewed times, and a boundary found in one
+    space with positions taken in another would silently drop rows.
+    """
+    m = merge_of([fake_index(list(range(0, 60_000))),
+                  fake_index(list(range(0, 60_000)))])
+    m.set_skews({0: 7_777, 1: -3_333})
+    assert_matches_serial(m, window=WINDOW_ROWS)
+    m.build_checkpoints(window=2048)
+    assert_matches_serial(m, window=2048)
+
+
+def test_an_empty_merge_builds_empty_tables():
+    m = merge_of([fake_index([])])
+    m.build_checkpoints()
+    assert m.total == 0
+    assert m._cp_row.size == 0
+    assert m._cp_cursors.shape == (0, 1)
+
+
+def test_windows_are_at_least_the_target_and_start_at_row_zero():
+    """
+    The thinning rule, stated as the two things that must hold: the first
+    window starts at row 0 or the merge loses its head, and no window is
+    smaller than the target or a 100M-row build spawns windows without end.
+    """
+    m = merge_of([fake_index(list(range(0, 90_000))),
+                  fake_index(list(range(0, 90_000)))])
+    times, bases = m._build_windows(4096)
+    assert bases[0] == 0
+    assert times.size == bases.size
+    assert np.all(np.diff(bases) >= 4096)
+    assert np.all(np.diff(times) > 0)
+    assert bases[-1] < m.total
 
 
 # ---------------------------------------------------------------------------

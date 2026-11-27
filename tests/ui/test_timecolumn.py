@@ -277,6 +277,19 @@ def test_applying_the_dialog_keeps_the_zero_point_the_menu_set(window):
     assert window.time_display.zero_us == zero
 
 
+def copied_as(view, preset) -> str:
+    """
+    Copy with `preset`, and read back what landed.
+
+    No pumping: `tests/ui/conftest.py` gives every test a `FakeClipboard`, and
+    its docstring carries the three Windows mechanisms -- ownership handover,
+    window destruction, delayed rendering -- that made reading the real one
+    non-deterministic, along with the three fixes that failed against them.
+    """
+    view.copy_as(preset)
+    return QApplication.clipboard().text()
+
+
 def test_as_displayed_copies_the_column_the_reader_was_looking_at(window):
     """
     FR-46b's `aligned` means what is on screen, and in delta mode what is on
@@ -285,8 +298,7 @@ def test_as_displayed_copies_the_column_the_reader_was_looking_at(window):
     window._set_time_mode(TimeMode.DELTA)
     window.view.set_current_row(100)
     window.view.set_current_row(101, extend=True)
-    window.view.copy_as(Preset.ALIGNED)
-    text = QApplication.clipboard().text()
+    text = copied_as(window.view, Preset.ALIGNED)
     assert "+41.000000" in text
 
 
@@ -299,7 +311,10 @@ def test_an_attributed_copy_keeps_clock_time(window):
     window._set_time_mode(TimeMode.DELTA)
     window.view.set_current_row(100)
     window.view.set_current_row(101, extend=True)
-    window.view.copy_as(Preset.ANNOTATED)
-    text = QApplication.clipboard().text()
+    text = copied_as(window.view, Preset.ANNOTATED)
+    # Guarded, because the assertion below it is a *negative* one and an empty
+    # clipboard would satisfy it without complaint -- which is how this test
+    # passed for a while against a clipboard that had been emptied under it.
+    assert text.strip(), "nothing reached the clipboard"
     assert "+41.000000" not in text
     assert format_wall_us(window.session.rows(100, 1)[0].ts) in text

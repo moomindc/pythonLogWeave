@@ -45,6 +45,17 @@ D4's point is that they answer different questions, so "minimap only" and
 "timeline only" are both ordinary configurations rather than steps on a scale.
 """
 
+MINIMAP_ZOOM = "view/minimap_zoom"
+"""
+Pixel rows per display line on the minimap, or 0 for the fitted strip (M8a).
+
+Persisted because it is a reading preference and not a property of the files:
+somebody who wants the whole stream compressed wants that tomorrow as well.
+Stored as the pixel count rather than as a mode name so that the fitted strip
+is the zero of the same scale instead of a separate kind of thing -- see
+`strips.FIT`.
+"""
+
 
 TIME_MODE = "view/time_mode"
 TIME_PATTERN = "view/time_pattern"
@@ -127,6 +138,16 @@ def write(key: str, value: object) -> None:
 def font_point() -> int:
     """The remembered text size, defaulting to what the application ships."""
     return read_int(FONT_POINT, theme.FONT_POINT, low=FONT_MIN, high=FONT_MAX)
+
+
+def minimap_zoom() -> int:
+    """
+    SPEC 8.3: the minimap's zoom, in pixel rows per display line.
+
+    `strips.FIT` (0) is a legitimate value and the low end of the clamp, so a
+    reader who chose the compressed strip keeps it.
+    """
+    return read_int(MINIMAP_ZOOM, theme.MINIMAP_PX_PER_LINE, low=0, high=8)
 
 
 def lane_width() -> int:

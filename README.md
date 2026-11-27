@@ -13,9 +13,27 @@ Notepad++ DocMonitor — combining what each does well: correct timestamp
 interleaving, a real follow-tail engine, and a GUI that does not fall over on large
 files.
 
-> **Status: M7 complete.** Merging, following, highlighting, both overview
-> strips, search, filters, copy and export all work; profiles, file association
-> and packaging do not yet. See [Roadmap](#roadmap).
+> **Status: M8a complete, M9 all but done.** Merging, following, highlighting,
+> both overview strips, search, filters, copy, export, profiles and bookmarks
+> all work; rule sets import and export as reviewable TOML, which completes the
+> last feature owed before v1.0; and [`tools/build_exe.py`](tools/build_exe.py)
+> freezes a standalone Windows exe with its third-party licence manifest and an
+> About dialog.
+> **Code signing is deferred to 1.1**: the mechanism is there, the certificate
+> is not — that is a purchase, not a task — so v1.0 builds are unsigned and
+> SmartScreen warns about them. **NFR-12 was measured,
+> decomposed, and then split**: warm start is met at 824 ms and is the budget
+> now; cold start is recorded rather than budgeted, at 2.6–3.6 s, because Qt
+> and numpy alone account for roughly the whole original 2 s and nothing in
+> the application's control moves it. Recorded in
+> [`docs/BACKLOG.md`](docs/BACKLOG.md).
+>
+> M9 also found an **access violation that predates it** — measured at the
+> previous commit, and intermittent enough to have survived a green suite: the
+> window released objects — a thread, then a worker — that a live thread was
+> still using. Three causes, all fixed, and the investigation is written up because
+> most of it was spent reading the wrong thread's stack. See
+> [Roadmap](#roadmap) and [M9](#m9--what-it-delivers-and-what-it-found).
 
 - [`docs/PRD.md`](docs/PRD.md) — product requirements: goals, 55 functional
   requirements, performance budgets, decisions, risks
@@ -143,7 +161,7 @@ looked at.
 
 ```bash
 python tools/gen_corpus.py --out tests/corpus     # corpus + ground truth
-python -m pytest                                  # the suite: 1027 tests
+python -m pytest                                  # the suite: 1567 tests
 python -m pytest --ignore=tests/ui                # the engine only, no Qt needed
 python -m ruff check .                            # lint
 python tools/bench.py                             # engine kernels
@@ -154,6 +172,117 @@ The corpus is generated, never committed, so a stale or hand-edited one cannot
 make a test pass. The GUI tests skip themselves entirely when Qt is absent,
 which is what lets the engine CI job install numpy and pytest and nothing else;
 `tests/test_architecture.py` is what stops Qt creeping below the UI layer.
+
+### 6. Build a standalone executable
+
+```bash
+python -m pip install -e ".[build]"      # once: adds PyInstaller
+python tools/build_exe.py                # -> dist/LogWeave/LogWeave.exe
+```
+
+That is the whole recipe. It must run in the **virtualenv that has PySide6
+installed** — PyInstaller bundles whatever Qt it can see, so a build from a bare
+system Python fails at analysis time rather than producing a broken exe.
+
+| Flag | Effect |
+|---|---|
+| *(none)* | One folder, `dist/LogWeave/` — `LogWeave.exe` plus `_internal/`. ~139 MB |
+| `--onefile` | One self-extracting `dist/LogWeave.exe`. Hand it to someone to double-click |
+| `--console` | Keep a console window, so a crash leaves a readable traceback |
+| `--clean` | Discard PyInstaller's cache and the previous output first |
+| `--zip` | Also write `dist/LogWeave-<version>-win64.zip` beside the build |
+| `--dist DIR` | Put the finished build somewhere else |
+| `--work DIR` | Scratch directory; defaults to a temp dir, not the repo |
+| `--sign` | Authenticode-sign the exe; needs a certificate (below) |
+| `--sign-sha1 T` | Certificate in the Windows store, by thumbprint |
+| `--sign-pfx F` | PKCS#12 certificate file; password via `LOGWEAVE_SIGN_PASSWORD` |
+
+A release build is `python tools/build_exe.py --clean --zip`.
+
+**One folder is the default, deliberately.** A one-file build unpacks ~100 MB of
+Qt into a temp directory on *every* launch, which is seconds before the first
+frame — the opposite of what NFR-1 asks of this program. One folder starts
+immediately, and it is also the form that keeps the Qt DLLs replaceable, which is
+a condition of LGPL compliance (SPEC §16.1).
+
+Three things the script does that a bare `pyinstaller` invocation would not:
+
+- **Prunes Qt.** The app imports `QtCore`, `QtGui` and `QtWidgets` and nothing
+  else, so ~40 other PySide6 modules are excluded by name; WebEngine and Qml
+  alone are most of an unpruned build. `QtNetwork`, `QtSvg`, `QtOpenGL`,
+  `QtDBus` and `QtXml` are *kept* on purpose — they are small, and Qt plugins
+  link against them, so dropping one trades a few megabytes for a "failed to
+  load plugin" warning at startup.
+- **Freezes through `tools/exe_entry.py`**, not `logweave/__main__.py`. The shim
+  calls `multiprocessing.freeze_support()` as its first statement, without which
+  every indexing worker re-executes the exe and opens a second LogWeave window
+  instead of indexing a file; and it imports `logweave.ui.app` absolutely,
+  because PyInstaller compiles the entry script as a parentless `__main__` where
+  `__main__.py`'s relative import has nothing to resolve against.
+- **Fills in the Properties tab.** Version, description and copyright are
+  generated from `__version__` into a Windows version resource, and
+  `logweave/ui/logweave.ico` becomes the exe's icon.
+
+It also **generates the third-party licence manifest** and bundles the licence
+texts, which SPEC §16.1 requires: `THIRD-PARTY-LICENSES.txt`, `LGPL-3.0.txt`,
+`GPL-3.0.txt`, `LICENSE` and `NOTICE` land beside the exe, and the same files go
+inside the bundle where the About dialog reads them. Qt's LGPL text had to be
+**vendored** — PySide6's wheels ship only `LicenseRef-Qt-Commercial.txt`, the
+commercial *alternative* — and both the LGPL and the GPL it incorporates by
+reference are included.
+
+And it **prunes 20 MB of Qt that nothing here loads**: excluding `PySide6.QtQml`
+drops the binding, but PyInstaller's PySide6 hook collects `Qt6Qml.dll`,
+`Qt6Quick.dll`, `Qt6Pdf.dll` and friends anyway. Each name on that list was
+verified by deleting it from a finished build and launching. `opengl32sw.dll`
+stays, at 20.6 MB the single largest file: it is Mesa's software OpenGL, Qt's
+fallback where there is no usable GL driver — a VM, an RDP session, a server
+with basic display drivers, which is where a log viewer gets used.
+
+UPX is off (`--noupx`): compressed sections are a reliable source of antivirus
+false positives.
+
+**Signing: the mechanism is built, the signature is not.** `--sign` drives the
+Windows SDK's `signtool`, always with an RFC 3161 timestamp — not a flag,
+because an untimestamped Authenticode signature stops validating the day the
+certificate expires and takes every distributed copy with it — and the build
+fails if the result does not verify, since a broken signature reads as
+deliberate. **LogWeave has no code-signing certificate**, so released builds are
+unsigned, SmartScreen warns about them, and every unsigned build says so. That
+is a purchase, not an engineering task.
+
+**NFR-12: warm is the budget, cold is recorded.** `python tools/bench_start.py` times launch to a window that answers `WM_NULL`, measured from outside the process so the interpreter, the Qt import and any one-file unpacking are all inside the clock.
+
+| first launch after a fresh build | before pruning | as shipped |
+|---|---|---|
+| Bundle | 159 MB | **139 MB** |
+| Cold | 2995 ms | **2606 ms** |
+| Warm, best of 5 | 836 ms | **824 ms** |
+| NFR-12 warm budget | 2000 ms | 2000 ms |
+
+Warm is reproducible to a few milliseconds — 820 ms best of nine, 824 ms median. Cold is not: three builds of the same tree measured 2606, 2924 and 3553 ms, and each is a **floor**, because a script cannot empty the file cache without elevation. That asymmetry is the whole finding.
+
+Pruning 20 MB of Qt bought 389 ms of it. Then the start was decomposed, and that is what closed the question rather than escalating it — measured warm, each in a fresh process:
+
+| on the path to a shown window | warm | movable? |
+|---|---|---|
+| `import PySide6.QtWidgets` | 246 ms | no — native DLLs plus shiboken |
+| `import numpy` | 213 ms | no — `MainWindow` constructs a `Session` |
+| LogWeave's own modules, on top | 308 ms | 19.6 ms of it |
+| `QApplication()` + `MainWindow()` + `show()` | 95 ms | no — `MainWindow()` is 63 ms |
+
+So the floor is 458 ms warm of Qt and numpy before a line of LogWeave runs, and on the one cold-versus-warm figure for the same import tree (4.7×) that extrapolates to about the entire 2 s. **SPEC §16 named Nuitka as the fallback for a cold miss, and it was declined on this evidence**: it compiles module bodies, which is the 308 ms, against a 600–1500 ms gap — for an MSVC toolchain, build times in tens of minutes, and a rewrite of the licence, prune and signing pipeline.
+
+One tempting fix is worth recording because it looks like a win and is not. `ui/settings.py` wants a single formatting helper, `from ..session import timefmt`, and `session/__init__.py` eagerly imports `bookmarks`, which imports numpy. Making that lazy is correct hygiene and buys **nothing**: `timefmt` imports `index.civil`, and `civil` imports numpy too. It changes which line pulls numpy, not whether it is pulled.
+
+The lesson is about budgets rather than start-up. A 2 s figure was written before any code existed, and what made it unreachable was not the implementation but the decision to build on Qt and numpy — which is the right decision. A budget that no choice inside the application can move is the wrong thing to gate a build on, so NFR-12 now gates on warm start and reports cold.
+
+If `--clean` reports it *could not delete the previous build*, the build carries
+on anyway and overwrites what it can. This tree lives under OneDrive, and a sync
+client, a virus scanner, an open Explorer window or a still-running LogWeave
+keeps a handle on the old `dist/LogWeave`; Windows then refuses to remove the
+directory even once its files are gone. The script retries with a backoff, and
+`--dist` to somewhere unsynced is the fix if it repeats.
 
 ### Using the GUI
 
@@ -556,6 +685,383 @@ python tools/bench.py --update-baseline           # after an intentional change
 
 ---
 
+## Performance on hundreds of megabytes, and on gigabytes
+
+Everything below is **measured end to end on one set**, through the same
+`Session` the window paints from — not projected from the kernel throughputs in
+[`docs/SPEC.md` §14.1](docs/SPEC.md). The kernels and the whole are different
+questions, and this section exists because at this size the answers diverge.
+
+**The set.** Eight files of 168 MB: **1.342 GB, 20,166,768 entries**, ~67 bytes
+an entry, format `ymd_hms_dot_f`, every file covering the *same* 24 hours so
+that every row interleaves with every other — the shape of one service tier
+whose eight nodes all logged the same day. Windows 11, 12 cores, 34 GB, one
+SSD, Python 3.14.5, NumPy 2.5.0.
+
+**Reproduce it with one command** (fixed 2026-11-26 — see below):
+
+```bash
+python tools/gen_corpus.py --out D:/big --only perf \
+    --perf 1280mb --perf-multi --perf-files 8 --perf-no-single
+```
+
+That writes `perf-1280mb/multi/part00..07.log`: eight files of 160 MiB,
+1,342,177,280 bytes, ~20.17 M entries. The entry count sits 0.008% off the
+20,166,768 recorded above and moves with `--seed`, because line lengths vary;
+the byte total does not, because generation runs to a target. Expect a few
+minutes and 1.4 GB of disk.
+
+These figures used to come from `gen_corpus.gen_perf_file` driven by a
+**throwaway script that was never committed**, so they were "repeatable in shape
+but not by a single command" — the one measurement in the project that could not
+be re-run, and, as it turned out, the one that found the worst defect. It was
+nearly reproducible all along: `scenario_perf` already wrote `ymd_hms_dot_f` and
+already anchored every file to the same 24 hours, which is the hard part and the
+reason the set interleaves row for row instead of concatenating. What was
+hardcoded was the file count (ten, where this measures eight) and a same-sized
+`single.log` written beside the set, so asking for 1.342 GB in eight files meant
+generating 2.7 GB and throwing half away. `--perf-files` and `--perf-no-single`
+exist for that, and `tests/unit/test_harness.py` now asserts that the documented
+flags and the quoted byte total agree — so the command and the figure cannot
+drift apart silently.
+
+Run-to-run variation of 15–20% is normal on a laptop under thermal load.
+
+### Opening the set
+
+| | Measured | Rate |
+|---|---|---|
+| Cold, single process | 21.3 s | 63.1 MB/s |
+| **Cold, 8-worker pool** | **11.1 s** | **121.2 MB/s** |
+| — the indexing alone, pooled | 8.3 s | **160.8 MB/s** (2.55× in-process) |
+| — the session open on top | 2.7 s | maps the sidecars, builds the merge |
+| **Warm reopen**, sidecars on disk | **2.6 s** | — |
+| — of which the merge checkpoint build | **2.46 s** | **94% of it** |
+| Sidecar cache written | 438.5 MB | **21.7 B/entry** |
+
+Three things in that table are worth more than the headline.
+
+**The pool is worth 1.92×, not 8×.** Eight files across eight workers index at
+160.8 MB/s against 63.1 MB/s in one process — 2.55× on the indexing, diluted to
+1.92× on the whole open by the session open that follows it. M0 projected
+"~820 MB/s aggregate across 12 cores" from a single-core kernel measurement;
+the real figure on eight real files is **160.8 MB/s**, a fifth of that. NFR-3's
+≥100 MB/s aggregate is still met, but with 1.6× margin rather than M0's claimed
+8×. The shortfall is memory bandwidth and one shared disk, which is the same
+wall M2b hit at 2.21× on four files and does not move by scheduling differently.
+
+**A single large file does not get the pool at all.** Chunks within one file are
+indexed serially, because a chunk cannot be indexed without the carry state from
+the one before it (SPEC §5.2). One 1.3 GB file therefore takes the ~21 s, not
+the ~11 s. The pool helps *sets*, which is what this section is about, and a
+single multi-gigabyte file is the case it cannot help.
+
+**The sidecar costs 33% of the log here, and ~4% on a production log.** It is
+`off` + `ts` + `flags` + `line_no` = 21 bytes an entry and nothing else, so its
+size relative to the log is set entirely by mean entry length. At this corpus's
+67 bytes that is a third; at a realistic 500 bytes it is about 4%. Budget disk
+by *entry count*, never by gigabytes.
+
+### Why the warm reopen is 2.6 s and not 7 ms — a correction to M2b
+
+M2b measured a warm reopen at **6.6 ms per file, independent of size**, and
+concluded that "the number of files matters while their size does not". That is
+true, and it is only true of the half it measured: `open_index`, which is a
+stat, a 64 KB hash and an `np.memmap`.
+
+A **session** open does one more thing, on every open, warm or cold:
+`Session._rebuild` constructs a `MergeIndex`, whose `__init__` calls
+`build_checkpoints` — one pass over every timestamp in every source. That pass
+is serial, and it is 94% of the warm reopen above. Measured against synthetic
+timestamps over 8 sources, it is almost perfectly linear:
+
+| Merged rows | Checkpoint build | Rate | Checkpoints held |
+|---|---|---|---|
+| 2 M | 0.24 s | 8.34 Mrow/s | 0.10 MB |
+| 8 M | 0.97 s | 8.25 Mrow/s | 0.22 MB |
+| 20 M | 2.43 s | 8.25 Mrow/s | 0.46 MB |
+| 50 M | 6.06 s | 8.25 Mrow/s | 1.04 MB |
+| 100 M | **12.3 s** | 8.13 Mrow/s | 2.02 MB |
+
+So **NFR-4 — "re-open an already-indexed 10 GB set in under 2.0 s to fully
+navigable" — is met or missed by entry count, not by bytes**, and M2b's "10 GB
+in 10 files, 0.07 s" was the mapping without the merge:
+
+- a 10 GB set of 500-byte entries is 20 M rows → **~2.5 s**, marginal;
+- a 10 GB set of 67-byte entries is 150 M rows → **~18 s**, nine times over.
+
+The design already anticipates the fix and does not yet apply it: SPEC §6.3
+says the build is *embarrassingly parallel* — `time_to_row` gives an exact row
+number for any time, so any time window can be built independently with exact
+global row numbering — and estimates ~2 s for 100 M rows across 8 workers
+against the 12.3 s measured serially. That parallel build is unbuilt. It is the
+single highest-value piece of work for large sets, and it is the reason the
+checkpoint memory claim (**2.02 MB for 100 M rows**, against 800 MB to
+materialise the order — 396×, confirming SPEC §6.2's 409× at a different size)
+is not the thing to celebrate here.
+
+### Scrolling froze at this size, and it was three lines of `session.py`
+
+This is the finding that matters most, and it was a **defect in shipped code,
+not a design limit**. **Fixed on 2026-11-24**, with the measurements below kept
+as written because the reasoning is the point — see *What the fix measures* at
+the end of this section for the after figures, and `tests/unit/test_rowcost.py`
+for the guard.
+
+`Session.rows` assembles each row for the painter, and read three fields per
+row:
+
+```python
+severity=int(ss.index.severity[ei]),
+multiline=bool(ss.index.is_multiline[ei]),
+inferred=bool(ss.index.ts_inferred[ei]),
+```
+
+Each of those three is a **property on `FileIndex` that masks the whole `flags`
+array and then takes one element** — `self.flags & FLAG_SEVERITY_MASK`,
+`(self.flags & FLAG_MULTILINE) != 0`, and so on. They are the right shape for
+every other caller, which wants the column: the histogram, the severity filter,
+the strips. On the paint path they mean a 48-row repaint makes **144 full passes
+over every entry in the source**, so the cost of drawing one screen is
+proportional to how much log is open.
+
+Measured on the set above — 2,520,846 entries a file — through the same
+`Session.rows` that `paintEvent` calls, at the damage-band sizes the view
+actually asks for:
+
+| Rows repainted | When | Shipped | Reading `flags[ei]` once | Budget |
+|---|---|---|---|---|
+| 1 | status bar, every cursor move | **8.24 ms** | 0.021 ms | — |
+| 3 | one wheel step (M3 blits the rest) | **24.8 ms** | 0.033 ms | 16 ms |
+| 48 | a seek, a resize, a filter change | **396 ms** | 0.196 ms | 16 ms |
+| 60 | a full viewport | **497 ms** | 0.227 ms | 16 ms |
+
+A wheel step is **1.5× over** the 60 fps budget and a full repaint is **25×**
+over it. The corrected column is the same method reading `int(ss.index.flags[ei])`
+once per row and masking the scalar — behaviour-identical, since
+`int((flags & 7)[i])` and `int(flags[i]) & 7` are the same number — and it is
+**2,188× faster** on a 60-row paint.
+
+**Why neither benchmark harness saw it, and it is not the reason you would
+guess.** `tools/bench.py` measures `MergeIndex.rows`, which returns the merged
+`(source, entry, ts)` arrays and never touches `flags` at all; it reports
+**49 µs** for 60 rows and is right about what it measures. `tools/bench_ui.py`
+*does* paint through a real view over a real `Session`, so it calls the offending
+code on every frame — but its corpus is `--entries 20_000` by default, where the
+three passes cost **51 µs a row**, or 2.5 ms of a 48-row repaint. That is ~18% of
+M3's measured 13.6 ms full repaint: not noise, but not a flag either, and it
+lands in a harness whose whole purpose is to attribute frame time to *glyphs*.
+Being linear in the file, it then grows out of all proportion:
+
+| Entries in the source | Per row | Per 48-row repaint |
+|---|---|---|
+| 20,000 (`bench_ui.py` default) | 51 µs | 2.5 ms |
+| 250,000 | 0.50 ms | 23.9 ms |
+| 2,520,846 (this set) | 8.11 ms | 389 ms |
+| 25,000,000 | 79.6 ms | 3.8 s |
+
+So the defect is near-invisible at every size the suite and both harnesses use,
+and needs a *large* file and the *real* `Session` together to show itself —
+which is the gap this section was written to close.
+`python tools/bench_ui.py --entries 2000000` would have found it.
+
+**Closed 2026-11-26.** `bench_ui.py` now defaults to `--entries 500_000`, where
+this table's rate puts a reintroduction at 1.0–1.6 ms a row against the ~180 µs
+baseline the harness measures — six to nine times it, so it fails a run instead
+of hiding in one. The run costs 62 s rather than 26 s, which is the whole price.
+More importantly every run now prints its own sensitivity, because the failure
+was never the number 20,000: it was that nothing *said* the benchmark could not
+see this class of defect, so a green bench read as a clean bill of health. Below
+200,000 entries it now says so outright. The guard that is actually cheap and
+sensitive remains `tests/unit/test_rowcost.py`, which asserts the shape of the
+access rather than its duration.
+
+Getting that sensitivity line right needed two goes, and the error is worth
+recording next to the table that caught it. The first version anchored its
+arithmetic on **20.2 M** — the merged row count at the top of this section — and
+printed *8 µs a row* at 20,000 entries, against the **51 µs** measured in the
+table above. The cost scales with the entries in **one source**, 2.5 M here, not
+with merged rows, and `--entries` sets exactly that; anchoring on the wrong one
+understates it eightfold and makes the rise look sub-linear when across these
+four rows it is a steady 2.0–3.2 µs a row per thousand entries. A derived number
+printed beside a measured one is how that got caught within minutes.
+
+The other signature is in the table above: a cold random jump and a smooth
+scroll cost **the same**. The merge engine makes a scroll 56× cheaper than a
+jump (block cache, SPEC §6.2, 98.5% hit rate); when both land at ~0.5 s, the
+merge is not what you are waiting for.
+
+#### What the fix measures
+
+Measured after the change on a freshly generated single file, through the same
+`Session.rows` that `paintEvent` calls, median of 20 reads at scattered start
+rows. The **before** column is the same script against the same file with the
+three property reads put back, so the two columns differ by nothing but those
+three lines:
+
+| Rows repainted | Before | After | Budget |
+|---|---|---|---|
+| 1 | 1.678 ms | **0.016 ms** | — |
+| 3 | 5.112 ms | **0.019 ms** | 16 ms |
+| 48 | 61.242 ms | **0.244 ms** | 16 ms |
+| 60 | 60.883 ms | **0.215 ms** | 16 ms |
+
+*500,000 entries, 41.8 MB.* **251× on a 48-row repaint**, and a full viewport
+goes from 3.8× over the frame budget to 1.4% of it. The figure is smaller than
+the 2,188× above because the file is 5× smaller — which is the whole point of
+the defect, and the next table is the proof that it is gone:
+
+| Entries in the source | 60-row paint, after |
+|---|---|
+| 500,000 (41.8 MB) | 0.215 ms |
+| 2,000,000 (168.7 MB) | **0.263 ms** |
+
+Four times the file for 22% more time, where the defective path would have cost
+four times as much — so the term that was linear in the file is gone, and what
+is left is the cache and row locality. `tests/unit/test_rowcost.py` guards it
+by shape rather than by duration: a `FileIndex` whose column properties raise on
+use must still serve `rows()`. A timing assertion sensitive enough to catch this
+at a size the suite can afford would be flaky, and the thing that was wrong was
+never a duration — it was which object got indexed.
+
+### What is genuinely fast at this size
+
+All of these are as-shipped and go nowhere near the defect above. The row
+figures use the corrected paint path, so that they describe the engine rather
+than the bug.
+
+| Operation | 1.342 GB / 20.2 M rows | Budget |
+|---|---|---|
+| Seek to an arbitrary timestamp | **37.5 µs** | NFR-6: 50 ms |
+| 60 rows while scrolling | **0.227 ms** | NFR-5: 16 ms |
+| 60 rows after a random jump | **0.231 ms** | NFR-5: 16 ms |
+| Timeline strip, 1200 px, cold | **1.8 ms** | — |
+| Minimap, 800 px, cold | 37.1 ms | — |
+| Minimap, 800 px, memoised | **0.042 ms** | NFR-5: 16 ms |
+| Resident memory, idle | **232 MB** working set, 410 MB commit | NFR-7: 500 MB |
+
+Memory is worth a note, because the obvious number is the misleading one. A
+*working set* on Windows counts memory-mapped file pages, so it reads 1.8 GB
+right after a cold index and 2.2 GB at peak — those are reclaimable sidecar and
+log pages, not the application's own memory. **Private commit** is the figure
+NFR-7 is about: **410 MB idle**, rising to 484 MB after a scan that touches
+every byte of all eight files. Under the 500 MB budget, with little room spare.
+
+### Search
+
+| Query over 1.342 GB | Time | Rate | Hits |
+|---|---|---|---|
+| Literal, case-sensitive, no match | **0.64 s** | **2100 MB/s** | 0 |
+| Literal, any case, no match | 2.94 s | 456 MB/s | 0 |
+| Literal, case-sensitive | 3.54 s | 379 MB/s | 200,349 |
+| Literal, any case | 4.19 s | 321 MB/s | 200,349 |
+| Regex `slow query took \d+ms` | 2.42 s | 555 MB/s | 200,542 |
+
+NFR-10 allows 5 s for a literal over 10 GB and is met **only** on the scan:
+2100 MB/s out of the mapping is 4.8 s for 10 GB, which is the `mmap.find`
+margin M7 measured and the reason `FileSource.find` answers out of its mapping
+rather than over copied chunks.
+
+What this set adds is that **the scan stops being the cost as soon as there are
+hits**. 200,349 hits in 1.342 GB — one row in a hundred — takes the same search
+from 0.64 s to 3.54 s: 2.9 s of collecting, deduplicating against entry
+boundaries and assembling `(source, entry)` pairs, against 0.64 s of finding.
+A search for something *rare* is bounded by NFR-10's scan rate; a search for
+`ERROR` in a log full of errors is bounded by how many answers it has to build.
+Partial results land every 120 ms either way, so the count is moving from the
+first fifth of a second and the bar is usable throughout — which is what makes
+the 4 s acceptable rather than the 4 s being fast.
+
+Case-insensitivity costs 4.6× on an unmatched scan (2100 → 456 MB/s), being one
+extra `bytes.lower()` pass over every chunk. That is still **5.2×** better than
+`re.IGNORECASE` on the same corpus, which M7 measured at 88 MB/s, and is why the
+fold exists at all.
+
+### Filters
+
+| Filter over 20.17 M rows | Tier | Apply | Kept | First paint | Clear |
+|---|---|---|---|---|---|
+| Two of eight sources | 1 | **74 ms** | 5,033,708 (25%) | 1.22 ms | 0.01 ms |
+| Time window | 1 | **291 ms** | 5,049,528 (25%) | 6.69 ms | 0.21 ms |
+| ERROR + CRITICAL only | 1 | **336 ms** | 1,408,791 (7%) | 6.51 ms | 0.24 ms |
+| Hide TRACE and DEBUG | 1 | **523 ms** | 15,877,201 (79%) | 7.37 ms | 0.26 ms |
+| Text contains `pool` | 2 | **8.83 s** | 3,261,162 (16%) | 6.05 ms | 0.25 ms |
+
+Three things this confirms and one it adds.
+
+**NFR-9 is crossed earlier than M7 thought — at ~20 M rows, not ~45 M.** M7
+measured `derive_checkpoints` alone and projected the 500 ms budget holding to
+about 45 M rows. Measured through `filters.apply`, which is what a click calls,
+the commonest real filter — hide DEBUG, which keeps nearly everything — is
+**523 ms at 20.17 M rows**, already marginally over. The difference is
+everything `apply` does around the derivation: a keep-mask pass per source, the
+per-source histograms the strips re-aggregate from, and assembling the result.
+The budget is missed by 5%, so this sharpens M7's number rather than
+contradicting it — but §14.2 item 7 should be costed against `apply`, not
+against `derive_checkpoints`.
+
+Selectivity still barely matters (74 ms to 523 ms tracks source count, not kept
+fraction), which is `derive_checkpoints` doing exactly its job: the filtered
+order is a subsequence of the unfiltered one, so the parent's checkpoints
+transfer by arithmetic instead of being re-merged.
+
+**Clearing a filter is free** — 0.01 to 0.26 ms, because the unfiltered merge
+was kept rather than rebuilt (FR-45). That is the difference between a filter
+you experiment with and one you think twice about.
+
+A **tier-2 text filter reads every byte**, and 8.83 s is that read, not the
+filtering. It publishes every 120 ms and is usable while it runs, with the
+direction of its incompleteness stated: an unfinished *include* shows too few
+rows and gains them, an unfinished *exclude* shows too many and loses them.
+
+A filtered merge's rows cost **6–7 ms** per 60 against 0.23 ms unfiltered — the
+derived checkpoints and the keep masks, paid per block replay. Still a third of
+a frame, but a 29× difference worth knowing before blaming the file size.
+
+### Marking a highlight rule on the strips is the one opt-in that scales badly
+
+One case-insensitive literal rule (`severity:fatal`), marked on the strips
+across the whole set: **32.4 s at 41 MB/s.**
+
+That is not a regression; it is SPEC §10.1's measured cost arriving at scale. A
+strip mark answers "where in the *whole* merged stream are the hits", so it has
+to read every byte of every source, and `re` has no DFA — 439 MB/s for one
+case-sensitive literal, 41 MB/s once it is case-insensitive, 0.39 MB/s for the
+full 30-branch default ruleset. Which is why `on_strips` is **off by default on
+every shipped rule** and is a per-rule flag rather than a global switch: on this
+set, marking the default ruleset would be close to an hour. Mark one or two
+rules you are hunting, not a palette.
+
+### Summary, and what to fix first
+
+At hundreds of megabytes a file and gigabytes a set, the engine is doing what it
+was designed to do — seeks in microseconds, rows in fractions of a millisecond,
+410 MB of private memory over 20 M rows, checkpoints 396× smaller than the order
+they stand in for — and three things stand between that and a window that feels
+right:
+
+1. ~~**The paint-path defect** above. Three lines, 2,188× on a full viewport,
+   and the only one of the three that is a bug rather than a budget.~~
+   **FIXED 2026-11-24** (`tests/unit/test_rowcost.py`). Until it was fixed,
+   scrolling a set this size was not usable, and no other number in this
+   section was what a reader experienced.
+2. ~~**The serial checkpoint build**, 12.3 s per 100 M rows on every open.~~
+   **BUILT 2026-11-24** (SPEC §6.3). A time partition across threads:
+   **3.3×**, and a warm reopen of 8 files / 12.0 M rows went **1554.9 ms →
+   473.8 ms**, which moves NFR-4's crossing point from about 15M rows to about
+   50M. Not §6.3's estimated ~7.5× — the ceiling is memory bandwidth, the same
+   one SPEC §5.3 met for indexing.
+3. **Within-file index parallelism** (SPEC §5.2), without which one
+   multi-gigabyte file indexes at one-core speed however many cores are idle.
+
+Item 3 is recorded in SPEC §5.2 as "the honest limit of M2b" but is not in
+§14.2 as work, and is now the only one of the three left. Item 1 was in neither
+document, because it was found while writing this section — which is why the remaining
+work now has one: [`docs/BACKLOG.md`](docs/BACKLOG.md), the ordered plan to
+v1.0 across all three documents.
+
+---
+
 ## Roadmap
 
 Milestones are defined in [`docs/SPEC.md` §17](docs/SPEC.md). This table is the
@@ -574,9 +1080,15 @@ living record — updated as each lands.
 | **M6a** | Settings screen, the highlight-rule editor, rule marks on both strips | ✅ **done** |
 | **M7** | Search, filters, selection, copy, export, navigation keys | ✅ **done** |
 | **M8** | Profiles, bookmarks, configurable timestamps, file association, recent lists | ✅ **done** |
-| **M9** | Packaging, signing, cold-start tuning, the TOML ruleset import/export — **v1.0** | ⬜ next |
+| **M8a** | Multi-line entries painted in full, the per-source offset dialog, the minimap as a map of the text | ✅ **done** |
+| **M9** | Packaging, signing, cold-start tuning, the TOML rule-set import/export — **v1.0** | ✅ parallel checkpoints, the licence manifest, About, rule-set I/O, and NFR-12 measured, decomposed and split into a met warm budget plus a recorded cold figure (Nuitka declined on the evidence). **Authenticode signing is deferred to 1.1** — the mechanism is built, the certificate is a purchase — so v1.0 ships unsigned and says so |
 
 Then: phase 2 Windows Event Log, phase 3 syslog listener.
+
+The remaining work is no longer shaped like a milestone — it is a defect in
+shipped code, a ship gate, and a set of measured breaches that breach nothing
+anyone is hitting today. [`docs/BACKLOG.md`](docs/BACKLOG.md) is the ordered
+plan of record across all three documents.
 
 ---
 
@@ -1707,6 +2219,12 @@ clipboard ownership again sends the previous owner — this same process — a
 holding. The application always has an event loop, so only a test can see it;
 `copied_text` is the helper that pumps one, with the explanation attached.
 
+**Both of these were superseded at M9**, and the second one was wrong — pumping
+is not enough, because the mechanism above destroys the data rather than delaying
+it. The tests no longer touch the system clipboard at all. The full account,
+including the two further fixes that also failed, is under
+[M9](#m9--what-it-delivers-and-what-it-found).
+
 ## M8 — what it delivers and what it found
 
 Coming back to the same investigation tomorrow. A profile that remembers which
@@ -1811,10 +2329,13 @@ that file turned out to belong on the other side of its own argument:
 - the cache cap, the poll intervals and the default copy format have no UI. A
   format to maintain with no reader.
 
-So what the file is actually for is **sharing a ruleset without sharing a
-profile**, and that is an import and an export of a ruleset — not a second store
-with precedence rules against the first. It moved to M9 as that feature, which
-is also where the TOML ruleset import/export owed since M4 has been sitting.
+So what the file is actually for is **sharing a rule set without sharing a
+profile**, and that is an import and an export of a rule set — not a second
+store with precedence rules against the first. It moved to M9 as that feature,
+taking the TOML import/export owed since M4 with it, and
+[that is what shipped](#sharing-a-rule-set). `settings.toml` is therefore never
+built: the name described a preference file, and what was wanted was a
+shareable document.
 
 ### Four defects, each of which looked like working code
 
@@ -1878,6 +2399,244 @@ extension is the behaviour everyone has learnt to resent, and a log viewer has
 no business doing it. An extension already claimed by something else is
 reported, never overwritten silently.
 
+## M9 — what it delivers and what it found
+
+The release milestone: a bundle that can be given to someone, a checkpoint build
+that keeps a warm reopen inside its budget at scale, and the last feature the
+spec still owed. What it also found was a crash that **predates this milestone
+and had survived a green suite** — measured at the previous commit, in the
+background-indexing machinery M2b introduced.
+
+**What it delivers.** The frozen bundle carries its third-party licences and Qt's
+LGPL text, an About dialog makes them reachable, `--sign` drives Authenticode
+with a mandatory timestamp, 20 MB of Qt nothing loads is pruned, and cold start
+is measured against NFR-12 for the first time — all above, under
+[Build a standalone executable](#6-build-a-standalone-executable). The
+checkpoint build is a time partition across threads (§6.3): **3.3×**, and a warm
+reopen of 12.0 M rows went from 1554.9 ms to 473.8 ms. And rule sets import and
+export as reviewable TOML, which completes FR-31.
+
+**Nothing is left in the v1.0 gate.** NFR-12 was settled by measurement —
+decomposed, then **split** into a warm budget that is met and a cold figure
+that is recorded, with SPEC §16's named Nuitka fallback declined rather than
+left hanging. The other open item, a code-signing certificate, is **deferred
+to 1.1**: it is a purchase rather than an engineering task, and the deferral
+does not decay, because signing is a post-processing step over a finished
+build — 1.1 can sign the same artefact v1.0 shipped. So v1.0 ships unsigned
+and says so, which is the one place it knowingly falls short of an **M**
+requirement.
+
+The **harness debt** that let those two defects hide is paid as well. The
+gigabyte set is reproducible by one documented command, and the paint benchmark
+now runs at a size where a reintroduction of the paint-path defect would fail
+the run rather than vanish into its own spread — and prints its own sensitivity
+either way, which is the part that was actually missing. Both are recorded in
+[`docs/BACKLOG.md`](docs/BACKLOG.md) under *Harness debt*.
+
+### Sharing a rule set
+
+**Edit ▸ Settings ▸ Highlighting** has **Import…** and **Export…** beneath your
+own rules. Export writes a flat TOML file; import adds what is in one to your
+rules. That is the whole feature, and the reason it is a file rather than a
+sync service is that a file can be reviewed:
+
+```toml
+format_version = 1
+name = "Gateway triage"
+
+[[rule]]
+name = "pool exhausted"
+pattern = "pool (exhausted|at capacity)"
+fg = "#ff8800"
+priority = 5
+on_strips = true
+
+[[rule]]
+name = "stack frame"
+pattern = 'at [\w.]+\('
+is_regex = true
+scope = "match"
+
+[[rule]]
+name = "retry storm"
+pattern = "retrying in"
+enabled = false
+severity = "WARNING"
+```
+
+A few choices in there are deliberate.
+
+**A regex is written as a TOML literal string**, so `at [\w.]+\(` stays exactly
+that rather than becoming `at [\\w.]+\\(`, which is what a quoted TOML string
+would require. Both are the same pattern to a parser and only one of them is
+reviewable — and a doubled backslash is the first thing a reviewer would try
+to "fix", which would change the pattern.
+
+**A rule at its defaults says almost nothing.** Only what differs from the
+shipped default is written, so a diff of two sets shows what differs rather than
+fourteen lines of identical scaffolding. The exception is `enabled = false`: it
+is the one field here whose default is *true*, so omitting it would quietly turn
+a rule you had switched off back on.
+
+**Import adds; it never replaces.** Someone else's file is nearly always *more*
+rules rather than a different set of them, and replacing would make importing
+the wrong file cost work you cannot get back. A name you already use is skipped
+and reported rather than renamed or overwritten — the name is the handle every
+edit uses, and silently renaming someone's rule would break the file they are
+reviewing against.
+
+**Both halves work on the dialog's working copy**, which means Cancel undoes an
+import completely, and Export writes rules you have only just typed — you do not
+have to OK the dialog before you can share what you composed in it.
+
+**Nothing in the file is trusted.** It came from someone else. A rule that
+cannot be read is dropped *with a reason shown next to the list*, and the others
+are kept, so one unbalanced bracket in a colleague's set does not cost you the
+other forty-nine. A file that is not TOML, is not UTF-8, is missing, or was
+written by a later version of LogWeave is reported the same way, because the
+answer is the same in each case: say so, change nothing. And the reports name
+the rules — "3 rules were skipped" would send you back to the file with nothing
+to look for.
+
+The file cannot claim a rule is built in, either. `builtin` is simply not part
+of the schema, so a shared set cannot grant itself the protection the shipped
+rules have.
+
+**One schema, three stores.** Your rules live in the registry as JSON, a profile
+carries its own as `[[highlight.rule]]` tables, and a shared set is this file.
+All three convert through the same two functions in
+[`highlight/store.py`](logweave/highlight/store.py), because three stores that
+each decided for themselves what a rule contains would drift — and the symptom
+would be a rule that survives a restart but not an export.
+
+### The access violation was three bugs wearing each other's clothes
+
+`tests/ui/test_indexing.py` killed the process — no Python traceback, no Qt
+message. Measured by running that one file repeatedly:
+
+| | crash rate |
+|---|---|
+| The previous commit, untouched | 1 in 5 |
+| With the parallel checkpoint build | **4 in 5** |
+| After the first two fixes | 2 in 20 |
+| After the third | **0 in 30**, and clean full runs since |
+
+The parallel build did not cause it. It widened the window the race needed —
+and in doing so made a 1-in-5 crash reproducible enough to find, which is the
+only reason this milestone caught something the previous eight did not.
+
+All three causes are the same mistake: **the window let go of something a live
+thread was still using.**
+
+1. **Joining a thread from inside its own worker's `finished` slot.**
+   `_indexing_finished` called `QThread::wait`, which ran while the worker
+   thread was still unwinding the emission that had invoked it, racing that
+   thread's teardown of its own posted events.
+2. **An orphaned thread.** Removing that join exposed why it was there:
+   `_indexing_finished` starts the next queued batch, and it can do so *before*
+   the previous thread has emitted `finished`, so a single `self._thread`
+   reference was overwritten and a running `QThread` was left as a child of the
+   window with nothing holding it. Destroying a running `QThread` aborts.
+3. **The real one.** `IndexWorker` is created with no parent, so **PySide owns
+   its C++ object** and deletes it the moment the last Python reference goes.
+   `_indexing_finished` did exactly that — `self._worker = None` — on the main
+   thread, while the worker thread was still inside the `finished` emission.
+   The thread then read freed memory. `start` already wires `worker.finished →
+   worker.deleteLater`, which deletes it correctly on its own thread; the
+   refcount drop was racing that and sometimes won.
+
+The window now keeps every live thread in a list and every finished worker in
+another, releasing each only once no thread it started is still running.
+
+### Reading the wrong thread's stack for a whole session
+
+Worth more than the fix. `faulthandler` prints **every** thread, and the
+faulting one was not first:
+
+```
+Windows fatal exception: access violation
+
+Current thread 0x00000b30 [QThread] (most recent call first):
+  <no Python frame>
+```
+
+Printed below that was the *main* thread, sitting in `Session.add_files` →
+`FileSource.open`. That stack was read as the crash site, and everything that
+followed from it was wasted: a theory that the indexer was rewriting a sidecar
+under the main thread's mmap — disproved, because `index/sidecar.py` already
+writes via `mkstemp` and `os.replace`, so a sidecar is never modified in place —
+and a theory that a Python exception was escaping a Qt slot, disproved by a probe
+that wrapped `add_files` and caught nothing across a crashing run.
+
+Two measurement mistakes cost more than the bug did, and both have the same
+shape — **an experiment that proves nothing being read as proving something.**
+
+- A `PYTHONPATH` built by concatenating a Git Bash path with a `C:`-prefixed one
+  splits on the drive colon. `pytest -p` could not import the probe and exited
+  immediately. Three "experiments" ran nothing at all, and their silence was
+  read as evidence.
+- The crash detector grepped for `Fatal Python error`, which this crash never
+  prints. The shell reported two segfaults while the counter said `0 / 20`.
+
+So: **check that an experiment ran before believing what it did not find**, and
+when a dump lists several threads, find the faulting one before reading any
+stack.
+
+### A system clipboard cannot be made deterministic from inside the test
+
+Four clipboard assertions failed in full runs against `''`, in tests that passed
+alone. Three mechanisms were at work, which is why each fix looked right and
+then was not:
+
+1. A write takes ownership; a second write re-takes it, **posting** this same
+   process a `WM_DESTROYCLIPBOARD` that Qt answers by releasing what it holds.
+2. **Destroying a window that owns the clipboard empties it the same way** — and
+   `deleteLater` only posts the destruction, so a window one test dropped is
+   destroyed in the middle of a later one.
+3. Qt publishes the Windows clipboard by **delayed rendering**: it advertises
+   the formats and renders the bytes on demand, so a read can arrive while
+   ownership is still settling.
+
+| Attempt | Result |
+|---|---|
+| Pump **before** the write, never between write and read | Correct and necessary; not sufficient |
+| Pump harder — more passes, retry the read | Fixed one test, could not fix the next. Once the destroy message has fired the data is *gone*; pumping cannot bring back what was released |
+| Retry the **copy**, behind a real 30 ms event loop | **Actively worse.** Turning a real loop delivers mechanism 2's posted window destructions, emptying the clipboard it was trying to fill. Passed alone; failed four tests in the full suite. Also took the suite from 93 s to 208 s |
+| **Replace it** — a `FakeClipboard`, autouse, one per test | What landed |
+
+Nothing is lost by the fake. Everything this application copies goes through one
+line — `QGuiApplication.clipboard().setText(text)` in `mergedview.copy_as` — so
+the selection, the `RowFormatter`, the preset and the columns are all still under
+test. What it stops testing is Qt's own clipboard plumbing, which is Qt's to test
+and was the only flaky part. Patched onto `QGuiApplication`, which `QApplication`
+inherits from, so production writes and test reads see one object.
+
+The lesson is the shape rather than the tuning: **a system-wide,
+ownership-based, asynchronously-rendered resource is not testable in place.**
+Three attempts across two milestones went into pumping it; replacing it took
+twenty minutes and halved the UI suite.
+
+One more thing worth keeping: what nearly hid all of it is that one of the
+assertions was a *negative* one — `"+41.000000" not in text` — which an empty
+clipboard satisfies silently. **A negative assertion about a clipboard needs a
+non-empty check first.**
+
+### A deferral can outlive its reason
+
+Rule-set TOML was owed from M4 and deferred twice, recorded each time as needing
+a TOML *writer* and therefore a dependency decision, because `tomllib` is
+read-only. That was true when it was written and stopped being true at M5, when
+the profile writer emitted TOML by hand rather than take a 400 KB dependency for
+comment preservation it did not need (above, under M8). Nothing re-checked it,
+because the note explaining the block was still perfectly accurate about
+`tomllib`.
+
+The work that was actually left was one decision — whether to write the escaping
+twice — and the answer was to extract it to `logweave/tomlwrite.py`, shared by
+both writers. Two copies of those rules would eventually disagree, and the
+symptom would be a path one half of the application reads differently from the
+other.
+
 ## Layout
 
 ```
@@ -1885,6 +2644,7 @@ docs/          PRD.md, SPEC.md
 requirements.txt      numpy + PySide6, to run it
 requirements-dev.txt  the above + pytest + ruff, to work on it
 logweave/
+  tomlwrite.py   TOML scalars, escaped by hand: `tomllib` only reads
   source/      layer 1: bytes in, however they are stored
     base.py          the LogSource contract everything else codes against
     winfile.py       CreateFileW with FILE_SHARE_DELETE; the SPEC 7.1.1 ladder
@@ -1926,6 +2686,7 @@ logweave/
   highlight/   layer 5 by number, Qt-free by rule: the rules, not the colours
     rules.py         HighlightRule, Ruleset, the one-pass compiled scanner
     builtins.py      the shipped rulesets: severity, shapes, syslog, and yours
+    toml_io.py       import and export a rule set as reviewable TOML
     store.py         your rules as text, read back without trusting a byte
   ui/          layer 5: the only layer allowed to import Qt
     mergedview.py    QAbstractScrollArea, custom paint, int64 row space

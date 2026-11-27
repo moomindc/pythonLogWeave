@@ -43,6 +43,7 @@ import tomllib
 from dataclasses import fields
 from pathlib import Path
 
+from .. import tomlwrite
 from .model import (
     FORMAT_VERSION,
     Bookmark,
@@ -418,55 +419,12 @@ def _note_unknown(table: dict, known, notes: list[str], where: str) -> None:
                      f"{'s' if len(extra) > 1 else ''} {', '.join(extra)}")
 
 
-def _s(text: str) -> str:
-    r"""
-    A TOML string. Escaped by hand, and that is why it is one place.
-
-    A Windows path is written as a **literal** string ('C:\logs\a.log') rather
-    than a basic one. Both are valid TOML and `tomllib` reads either, but a
-    basic string has to double every separator -- "C:\\logs\\a.log" -- and
-    FR-53 asks for a file a person can read and diff. A doubled path is the
-    first thing a reader would try to "fix", and a diff of two of them is
-    unreadable.
-
-    Anything carrying a single quote of its own, or a control character, goes
-    back to a basic string: a literal string has no escapes at all, so there
-    would be no way to write it.
-    """
-    text = str(text)
-    if ("\\" in text and "'" not in text
-            and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)):
-        return f"'{text}'"
-    out = []
-    for ch in text:
-        if ch in ('"', "\\"):
-            out.append("\\" + ch)
-        elif ch == "\n":
-            out.append("\\n")
-        elif ch == "\r":
-            out.append("\\r")
-        elif ch == "\t":
-            out.append("\\t")
-        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
-            out.append(f"\\u{ord(ch):04X}")
-        else:
-            out.append(ch)
-    return '"' + "".join(out) + '"'
-
-
-def _b(value: bool) -> str:
-    return "true" if value else "false"
-
-
-def _a(values) -> str:
-    return "[" + ", ".join(_s(v) for v in values) + "]"
-
-
-def _value(value) -> str:
-    if isinstance(value, bool):
-        return _b(value)
-    if isinstance(value, (int, float)):
-        return str(value)
-    if isinstance(value, (list, tuple)):
-        return _a(value)
-    return _s(value)
+# The escaping itself lives in `logweave.tomlwrite`, shared with the rule-set
+# writer (SPEC 10.1). Two copies of these rules would eventually disagree, and
+# the symptom would be a path one half of the application reads differently
+# from the other. Aliased rather than renamed at every call site, because the
+# short names are what make `dump` above readable as a template.
+_s = tomlwrite.string
+_b = tomlwrite.boolean
+_a = tomlwrite.array
+_value = tomlwrite.value

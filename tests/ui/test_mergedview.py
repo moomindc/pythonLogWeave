@@ -23,7 +23,7 @@ from PySide6.QtCore import QEvent, QPoint, QRect, Qt  # noqa: E402
 from PySide6.QtGui import QImage, QKeyEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from logweave.session import Session  # noqa: E402
+from logweave.session import Session, rowshape  # noqa: E402
 from logweave.ui.mergedview import (  # noqa: E402
     COPY_ROW_LIMIT,
     MARK_GUTTER,
@@ -65,16 +65,34 @@ def render(view) -> QImage:
 # geometry
 # ---------------------------------------------------------------------------
 
-def test_the_view_shows_a_whole_number_of_uniform_rows(view):
+def test_the_view_shows_a_whole_number_of_uniform_lines(view):
+    """
+    Lines are uniform; rows are not, since M8a (a multi-line entry is as many
+    lines as it has). `visible_rows` is entries and is the smaller of the two
+    exactly when something on screen is multi-line.
+    """
     assert view.row_height > 0
-    assert view.visible_rows() == view.viewport().height() // view.row_height
+    assert view.visible_lines() == view.viewport().height() // view.row_height
+    assert view.visible_rows() <= view.visible_lines()
+    assert sum(len(b.lines) for b in view._layout()) >= view.visible_lines()
 
 
 def test_the_scrollbar_covers_every_row_that_is_not_already_on_screen(view, session):
+    """
+    The maximum is the tail *origin*, not `total - visible_rows()`: the two
+    agree while every row is one line tall and differ by the height of
+    whatever is at the end of the log once they are not (`_tail_origin`).
+    """
     bar = view.verticalScrollBar()
     assert bar.minimum() == 0
-    assert bar.maximum() == session.total_rows - view.visible_rows()
+    assert bar.maximum() == view._tail_row()
+    assert bar.maximum() <= session.total_rows - view.visible_rows()
     assert bar.pageStep() == view.visible_rows()
+
+    # And the last row really is reachable from it, which is the property the
+    # maximum exists for.
+    view.scroll_to_row(session.total_rows - 1)
+    assert view.visible_span()[1] >= session.total_rows
 
 
 def test_scrolling_to_the_bottom_lands_on_the_last_screenful(view, session):
@@ -209,8 +227,8 @@ def test_the_column_is_shown_by_default_and_the_message_is_trimmed(view, session
     assert view.show_timestamp
     assert view.trims_timestamp()
     r = leading_ts_row(session)
-    assert view._row_text(r, trim=True) == r.message
-    assert not view._row_text(r, trim=True).startswith("2026")
+    assert view._row_lines(r, trim=True) == [r.message]
+    assert not view._row_lines(r, trim=True)[0].startswith("2026")
 
 
 def test_hiding_the_column_stops_the_trimming(view, session):
@@ -222,8 +240,8 @@ def test_hiding_the_column_stops_the_trimming(view, session):
     view.set_show_timestamp(False)
     assert not view.trims_timestamp()
     r = leading_ts_row(session)
-    assert view._row_text(r, trim=view.trims_timestamp()) == r.text
-    assert "2026-10-04" in view._row_text(r, trim=view.trims_timestamp())
+    assert view._row_lines(r, trim=view.trims_timestamp()) == [r.text]
+    assert "2026-10-04" in view._row_lines(r, trim=view.trims_timestamp())[0]
 
 
 def test_the_time_is_always_visible_one_way_or_the_other(view, session):
@@ -234,7 +252,7 @@ def test_the_time_is_always_visible_one_way_or_the_other(view, session):
     r = leading_ts_row(session)
     for shown in (True, False):
         view.set_show_timestamp(shown)
-        painted = view._row_text(r, trim=view.trims_timestamp())
+        painted = view._row_lines(r, trim=view.trims_timestamp())[0]
         assert shown or "2026-10-04" in painted
 
 
@@ -306,27 +324,48 @@ def test_the_message_column_shrinks_as_sources_are_added(view, session, corpus):
     assert view.message_width() < before
 
 
-def test_a_multiline_entry_paints_its_first_line_and_a_marker(view, session):
-    """
-    `drawText` draws a newline as a glyph rather than wrapping, so passing a
-    whole multi-line entry runs its continuation lines on to the end of the
-    first. Rows are a uniform height (SPEC 9.1), so only the head is painted.
-    """
-    from logweave.ui import theme
-
-    row = next(
+def multiline_row(session):
+    return next(
         r for r in session.rows(0, session.total_rows)
         if r.multiline and "\n" in r.text
     )
-    painted = view._row_text(row)
-    assert "\n" not in painted
-    assert painted.startswith(theme.MULTILINE_MARK)
-    assert painted.endswith(row.text.partition("\n")[0])
+
+
+def test_a_multiline_entry_paints_every_line_of_itself(view, session):
+    """
+    M8a, reversing SPEC 9.1's uniform row height.
+
+    `drawText` draws a newline as a glyph rather than wrapping, so an entry
+    handed over whole runs its continuation lines on to the end of the first.
+    Before M8a the answer was to paint the head and a marker, which hid the body
+    of every stack trace in the log; now the entry is split and each line is
+    drawn at its own baseline.
+    """
+    row = multiline_row(session)
+    lines = view._row_lines(row)
+    assert len(lines) == row.text.count("\n") + 1 > 1
+    assert not any("\n" in line for line in lines)
+    assert lines[0].endswith(row.text.partition("\n")[0])
+    assert lines[-1] == row.text.rsplit("\n", 1)[1].rstrip("\r")
+
+
+def test_a_multiline_entry_is_as_tall_as_it_has_lines(view, session):
+    """
+    The layout and the text agree, which is the one invariant the walk in
+    `_layout` rests on -- a disagreement of a line would show as the row below
+    bleeding through, on some files only.
+    """
+    row = multiline_row(session)
+    view.scroll_to_row(row.row)
+    band = view._layout()[0]
+    assert band.row.row == row.row
+    assert band.height == len(view._row_lines(row)) * view.row_height
+    assert band.height > view.row_height
 
 
 def test_a_single_line_entry_is_painted_unchanged(view, session):
     row = next(r for r in session.rows(0, 200) if not r.multiline)
-    assert view._row_text(row) == row.text
+    assert view._row_lines(row) == [row.text]
 
 
 # ---------------------------------------------------------------------------
@@ -466,3 +505,211 @@ def test_seeking_before_the_first_entry_lands_at_the_top(view, session):
     lo, _ = session.time_span()
     view.scroll_to_time(lo - 10_000_000)
     assert view.top_row() == 0
+
+
+# ---------------------------------------------------------------------------
+# variable row heights (SPEC 9.1 as amended at M8a)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def traced(tmp_path):
+    """
+    A log whose last entry is a stack trace taller than a screenful.
+
+    Both of the cases the layout walk has to get right in one file: an ordinary
+    multi-line entry in the middle, and a huge one at the very end, which is
+    where `total - visible_rows()` used to leave the tail unreachable.
+    """
+    lines = []
+    for sec in range(120):
+        stamp = f"2026-10-04 12:{sec // 60:02d}:{sec % 60:02d}.000000"
+        lines.append(f"{stamp} INFO request {sec} handled")
+        if sec == 60:
+            lines.append(f"{stamp} WARN retrying")
+            lines += [f"    frame {f}" for f in range(8)]
+    lines.append("2026-10-04 12:02:00.000000 ERROR fatal, dumping")
+    lines += [f"    at com.example.Frame{f}.run(Frame{f}.java:{f})"
+              for f in range(200)]
+    path = tmp_path / "traced.log"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def trace_view(app, traced):
+    s = Session(use_cache=False)
+    s.add_files([traced])
+    v = MergedLogView(s)
+    v.resize(1200, 800)
+    yield v
+    v.deleteLater()
+    s.close()
+
+
+def tall_row(view) -> tuple[int, int]:
+    """The first multi-line entry's row number, and how many lines it draws."""
+    row = next(r for r in view.session.rows(0, view.session.total_rows)
+               if r.multiline)
+    return row.row, len(view._row_lines(row))
+
+
+def test_the_layout_accumulates_heights_downward(trace_view):
+    """
+    The walk, which is what replaced the prefix sum SPEC 9.1 refused to build:
+    each band starts where the one above it ended, and the first starts at the
+    top of the viewport.
+    """
+    row, lines = tall_row(trace_view)
+    trace_view.scroll_to_row(max(0, row - 3))
+    bands = trace_view._layout()
+
+    assert bands[0].y == 0
+    for above, below in zip(bands, bands[1:], strict=False):
+        assert below.y == above.bottom
+        assert above.height == len(above.lines) * trace_view.row_height
+    assert any(len(b.lines) == lines for b in bands), "the trace is in view"
+    # Filled, and not much more: the walk stops as soon as the viewport is.
+    assert bands[-1].y < trace_view.viewport().height() <= bands[-1].bottom
+
+
+def test_a_click_inside_a_trace_selects_the_entry_it_belongs_to(trace_view):
+    """
+    `row_at_point` walks the layout rather than dividing by the row height.
+    The entry is the unit that gets copied, bookmarked and cited (D9).
+    """
+    row, lines = tall_row(trace_view)
+    trace_view.scroll_to_row(row)
+    band = trace_view._layout()[0]
+    assert band.row.row == row and len(band.lines) == lines
+
+    for dy in (0, band.height // 2, band.height - 1):
+        assert trace_view.row_at_point(band.y + dy) == row
+    assert trace_view.row_at_point(band.bottom) == row + 1
+
+
+def test_the_wheel_scrolls_display_lines_not_entries(trace_view):
+    """
+    The reason `_top_line` exists: a wheel notch moves three *lines*, so a
+    forty-line trace is read through rather than leapt over.
+    """
+    row, lines = tall_row(trace_view)
+    assert lines > 4, "want an entry taller than a wheel step"
+    trace_view.scroll_to_row(row)
+    assert (trace_view.top_row(), trace_view.top_line()) == (row, 0)
+
+    trace_view.scroll_by_lines(3)
+    assert trace_view.top_row() == row, "a notch left the entry"
+    assert trace_view.top_line() == 3
+    assert trace_view._layout()[0].y == -3 * trace_view.row_height
+
+    # And back out of it the way it came in.
+    trace_view.scroll_by_lines(-3)
+    assert (trace_view.top_row(), trace_view.top_line()) == (row, 0)
+    trace_view.scroll_by_lines(-1)
+    assert trace_view.top_row() == row - 1
+
+
+def test_scrolling_down_through_a_trace_lands_on_the_entry_after_it(trace_view):
+    row, lines = tall_row(trace_view)
+    trace_view.scroll_to_row(row)
+    trace_view.scroll_by_lines(lines)
+    assert trace_view.top_row() == row + 1
+    assert trace_view.top_line() == 0
+
+
+def test_the_tail_shows_the_end_of_a_trailing_trace(trace_view):
+    """
+    The regression `_tail_origin` exists for: with the old
+    `total - visible_rows()` the view stopped a screenful short of the end of a
+    log that ends in a big entry, and the last line was unreachable.
+    """
+    view = trace_view
+    total = view.session.total_rows
+    last = view.session.rows(total - 1, 1)[0]
+    assert len(view._row_lines(last)) > view.visible_lines(), \
+        "want a final entry taller than the viewport"
+
+    view.scroll_to_tail()
+    row, line = view.top_row(), view.top_line()
+    assert row == total - 1, "the tail is inside the last entry"
+    assert line > 0
+    # The last display line of the log is on screen, at the bottom.
+    bands = view._layout()
+    assert bands[-1].row.row == total - 1
+    assert bands[-1].bottom >= view.viewport().height()
+    assert bands[-1].y + len(bands[-1].lines) * view.row_height \
+        <= view.viewport().height() + view.row_height
+
+
+def test_scrolling_down_stops_at_the_tail(trace_view):
+    """Not past it: there is nothing below the last line to show."""
+    view = trace_view
+    view.scroll_to_tail()
+    at = (view.top_row(), view.top_line())
+    view.scroll_by_lines(500)
+    assert (view.top_row(), view.top_line()) == at
+
+
+def test_a_row_below_a_trace_is_scrolled_fully_into_view(trace_view):
+    """
+    The second thing `_origin_showing` exists for: moving the cursor down past
+    a trace.
+
+    `row - visible_rows() + 1` assumed every entry between the old top and the
+    new one was a single line tall, so a page down over a nine-line trace put
+    the cursor eight lines below the bottom edge -- the view scrolled, and the
+    row the user had just selected was still off screen.
+    """
+    view = trace_view
+    row, _ = tall_row(view)
+    view.scroll_to_row(0)
+    page = view.visible_rows()
+    target = max(row + 1, page)        # below the fold, with the trace above
+    assert target <= row + page, "the trace has to be inside the new window"
+
+    view.set_current_row(target)
+    band = next(b for b in view._layout() if b.row.row == target)
+    assert band.bottom <= view.viewport().height(), "the whole row is on screen"
+    assert view.row_at_point(band.bottom - 1) == target
+
+
+def test_a_capped_entry_paints_its_cap_and_the_layout_agrees(
+        trace_view, monkeypatch):
+    """
+    `LINES_PER_ENTRY_MAX`: some logs put a whole XML document under one
+    timestamp, and one entry must not be able to own the scrollbar.
+
+    The cap itself is asserted on the rule in `tests/unit/test_rowshape.py`;
+    what matters here is that the view's layout and its paint agree about a
+    capped entry's height, since they ask two different functions for it.
+    """
+    monkeypatch.setattr(rowshape, "LINES_PER_ENTRY_MAX", 4)
+    row, _ = tall_row(trace_view)
+    entry = trace_view.session.rows(row, 1)[0]
+
+    lines = trace_view._row_lines(entry)
+    assert len(lines) == 5
+    assert lines[-1].startswith("… +")
+    trace_view._lines.clear()                  # the old height is cached
+    assert trace_view._line_count(entry) == len(lines)
+
+    trace_view.scroll_to_row(row)
+    band = trace_view._layout()[0]
+    assert band.row.row == row
+    assert band.height == 5 * trace_view.row_height
+    render(trace_view)                         # must not raise
+
+
+def test_the_painted_line_count_grows_with_a_trace_on_screen(trace_view):
+    """
+    `_last_painted` is lines, not rows, because that is what the frame costs.
+    """
+    row, lines = tall_row(trace_view)
+    trace_view.scroll_to_row(0)
+    render(trace_view)
+    plain = trace_view._last_painted
+
+    trace_view.scroll_to_row(row)
+    render(trace_view)
+    assert trace_view._last_painted >= plain
+    assert trace_view._last_painted >= trace_view.visible_lines()

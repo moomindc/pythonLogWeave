@@ -11,20 +11,40 @@ gives the reasons; two are worth restating because they are not stylistic:
 * **The frame budget.** Painting ~60 rows directly is a known, bounded cost.
   An item view's delegate machinery is not, and NFR-5 is 16 ms.
 
-## Uniform row height is a design decision, not a shortcut
+## Variable row height, without the prefix sum that forbade it (M8a)
 
-SPEC 9.1 anticipated variable-height rows for multi-line entries. Implementing
-that would require a prefix sum of row heights to answer "which row is at pixel
-y" -- 8 bytes a row, which is *precisely* the structure the checkpointed merge
-exists to avoid (SPEC 6.1: 16 GB at the row ceiling). So rows are a uniform
-height, a multi-line entry shows its first line with a marker, and expanding one
-is a per-entry affordance rather than a global layout mode. That keeps
-row-to-pixel mapping O(1) at any file size.
+SPEC 9.1 ruled out variable-height rows, and the reason was sound: answering
+"which row is at pixel y" would need a prefix sum of row heights -- 8 bytes a
+row, which is *precisely* the structure the checkpointed merge exists to avoid
+(SPEC 6.1: 16 GB at the row ceiling). So a multi-line entry showed its first
+physical line and a marker, and a Java stack trace -- the single most
+informative thing in an application log -- was one line of "Exception in
+thread" with its body hidden.
+
+The prefix sum is only needed if the viewport can begin at an arbitrary
+*line*. It cannot: **the scroll unit is the entry**, so the top of the viewport
+is always an entry boundary and `top_row` is still a row index read straight
+off the scrollbar. Heights then accumulate *downward* over the ~60 entries on
+screen, which is what `_layout` does, once a frame, over data `paintEvent` was
+fetching anyway. Nothing per-row is materialised, nothing is cached beyond the
+visible window, and the mapping is O(window) at ten rows or ten billion.
+
+Two things follow from that choice rather than from the implementation:
+
+* A display line is **always** `_row_h` tall, uniformly. An entry is `n` of
+  them. That is what keeps every pixel/line conversion a multiplication and
+  lets a scroll still be a blit (`scrollContentsBy`).
+* Scrolling *within* a tall entry is a sub-scrollbar affair: `_top_line` holds
+  the display-line offset into the top entry, so a wheel step moves three
+  lines rather than jumping a forty-line trace whole. The scrollbar itself
+  still addresses entries, which is all it ever could at NFR-15's ceiling.
 """
 
 from __future__ import annotations
 
 import re
+from collections import OrderedDict
+from dataclasses import dataclass
 
 from PySide6.QtCore import QRect, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QWheelEvent
@@ -41,6 +61,7 @@ from ..session.rowformat import (
     RowFormatter,
     SourceNaming,
 )
+from ..session.rowshape import display_lines
 from ..session.timefmt import TimeFormatter
 from . import theme
 
@@ -88,6 +109,34 @@ rule from turning one row into the whole frame budget; the spans that survive
 are the highest-priority ones, because they are sorted before this is applied.
 """
 
+LAYOUT_CHUNK = 64
+"""
+Entries fetched per `session.rows` call while walking a layout.
+
+About a screenful, so the common walks are one call. Per-entry fetching would
+be correct and would turn the first paint after a seek -- the one frame where
+nothing is in the text cache -- into sixty round trips through the decode path.
+"""
+
+LINE_CACHE_ROWS = 65_536
+"""
+Entry heights held, against `Session`'s 4096 decoded texts.
+
+Sixteen times as many because an answer is three ints and the text it came from
+is a few hundred bytes: this is what makes scrolling back over ground already
+covered free, and the walks that place the viewport need heights for entries
+they will not paint. See `MergedLogView._lines`.
+"""
+
+LAYOUT_WALK_MAX = 4
+"""
+Screenfuls `_lines_between` will measure before giving up and saying so.
+
+It exists to keep `scrollContentsBy`'s blit decision cheap: past a few screens
+there is nothing on screen worth preserving, so the answer stops being worth
+computing and a full repaint is both simpler and no slower.
+"""
+
 COPY_ROW_LIMIT = 200_000
 """
 Most rows one Ctrl+C will put on the clipboard.
@@ -96,6 +145,33 @@ A clipboard is not an export target: at ~100 bytes a row this is already a 20 MB
 string, and the row ceiling is 2x10^9. Past this the copy is refused and says so,
 rather than appearing to work and silently giving back part of the selection.
 """
+
+
+@dataclass(frozen=True)
+class _Band:
+    """
+    One entry's place in the viewport: the rows `_layout` walked out.
+
+    `y` is the top of the entry in viewport pixels and may be **negative** --
+    the first band is offset by `_top_line` when the reader is part-way down a
+    tall entry. `lines` is what is drawn, already capped, so `height` and the
+    text agree by construction rather than by two call sites keeping in step.
+    """
+
+    row: object
+    """The `session.Row`, carried so `paintEvent` does not fetch it twice."""
+
+    y: int
+    lines: list[str]
+    row_h: int
+
+    @property
+    def height(self) -> int:
+        return len(self.lines) * self.row_h
+
+    @property
+    def bottom(self) -> int:
+        return self.y + self.height
 
 
 class MergedLogView(QAbstractScrollArea):
@@ -123,6 +199,49 @@ class MergedLogView(QAbstractScrollArea):
         self._top_row = 0
         self._paint_count = 0
         self._last_painted = 0
+
+        self._top_line = 0
+        """
+        Display lines of the top entry that are scrolled off the top.
+
+        The whole of what variable-height rows add to the scroll state, and the
+        reason the scrollbar did not have to change: it still addresses entries
+        (see the module docstring), and this covers the inside of the tall one
+        you are reading. Reset by every seek, because a seek means "put that
+        row on screen" and landing part-way into it would be answering a
+        different question.
+        """
+        self._lines: OrderedDict[tuple[int, int], int] = OrderedDict()
+        """
+        `(source, entry) -> display lines`, most recently used last.
+
+        Three ints an entry, so 65,536 of them is a rounding error against
+        `Session`'s own 4096 decoded texts -- and that asymmetry is the point.
+        The walks that place the viewport (`_lines_between`, `_tail_row`) need
+        heights for entries they are not going to paint, and re-deriving a
+        height means re-decoding the text. Holding the *answer* for sixteen
+        screenfuls either side makes scrolling back over ground already covered
+        free.
+
+        Counted from the decoded text and deliberately not from `line_no`
+        deltas, which look like they would do and do not: an entry's byte range
+        runs to the start of the next one, so it carries any blank line after
+        its terminator, and the two measures disagree by a line on exactly the
+        logs that put a blank line between records. A layout that disagreed
+        with what was painted by one line would show as a row of pixels of the
+        row below bleeding through, intermittently, on some files only.
+        """
+        self._layout_key: tuple | None = None
+        self._bands: list[_Band] = []
+        self._origin = (0, 0)
+        """
+        `(top_row, top_line)` as of the last paint -- `scrollContentsBy`.
+
+        Compared against where the view is *now* to work out how far the
+        contents moved, rather than trusting the `dy` Qt hands over: `dy` is in
+        scrollbar units, which stopped being the same thing as display lines
+        the moment an entry could be forty of them.
+        """
         self._show_timestamp = True
         self._show_alias = False
         self._show_line_no = False
@@ -328,10 +447,206 @@ class MergedLogView(QAbstractScrollArea):
 
     @property
     def row_height(self) -> int:
+        """
+        The height of **one display line**, which is a whole row only for an
+        entry that is one line long -- the overwhelming majority.
+
+        Kept as the line height rather than becoming "the height of the row you
+        are looking at", because every caller wants the former: the zoom steps
+        it, the strips divide by it, and a row's own height is `_Band.height`.
+        """
         return self._row_h
 
-    def visible_rows(self) -> int:
+    def visible_lines(self) -> int:
+        """Display lines the viewport can show. The unit the walks count in."""
         return max(1, self.viewport().height() // self._row_h)
+
+    def visible_rows(self) -> int:
+        """
+        Entries on screen, which is `visible_lines()` only while nothing in
+        view is multi-line -- the common case, and the identity every caller
+        relied on before M8a.
+
+        Still the right number for all of them: a page step, the scroll into
+        view on `set_current_row` and the strips' viewport box all mean
+        "entries you can see", and under a tall entry that is genuinely fewer.
+
+        An empty layout falls back to the line count rather than to one row.
+        That is the case where the merge could not serve the rows at `top_row`
+        at all -- a view sized before its session has caught up, or a row count
+        that has grown ahead of the merge behind it -- and "I cannot tell" is
+        better answered with the uniform estimate, which is what this was
+        before M8a, than with a 1 that would make a page step a single row.
+        """
+        bands = self._layout()
+        return len(bands) if bands else self.visible_lines()
+
+    # ------------------------------------------------------------------
+    # layout -- variable row heights without a prefix sum (see module docs)
+    # ------------------------------------------------------------------
+
+    def _line_count(self, row) -> int:
+        """
+        Display lines for one fetched row, remembered by `(source, entry)`.
+
+        Measured by asking `_row_lines` and counting what it gives back, rather
+        than by a `count("\\n")` that would be cheaper and would be a second
+        opinion: the cap, the `MORE_LINES` tail and the splitting rules all
+        live there, and a layout that disagreed with the paint by a line would
+        be a bug that only appeared on capped entries. One split per entry per
+        cache lifetime is the price of there being one answer.
+        """
+        key = (row.source, row.entry)
+        got = self._lines.get(key)
+        if got is not None:
+            self._lines.move_to_end(key)
+            return got
+        return self._remember(row, len(self._row_lines(row)))
+
+    def _remember(self, row, lines: int) -> int:
+        self._lines[(row.source, row.entry)] = lines
+        if len(self._lines) > LINE_CACHE_ROWS:
+            self._lines.popitem(last=False)
+        return lines
+
+    def _layout(self) -> list[_Band]:
+        """
+        The entries in the viewport, top down, with their pixel tops.
+
+        Rebuilt when the origin, the geometry or the font changes and reused
+        otherwise, because this is what `paintEvent`, `visible_rows`,
+        `row_at_point` and the strips all read, several times a frame between
+        them, and it decodes text to do it.
+
+        The walk is the whole of SPEC 9.1's amendment: it starts at an entry
+        boundary (`top_row`), accumulates downward until the viewport is full,
+        and never looks at a row it is not about to draw. `_top_line` lifts the
+        first band off the top of the viewport, which is how a tall entry can
+        be read through rather than jumped over.
+        """
+        h = self.viewport().height()
+        key = (self.top_row(), self._top_line, h, self._row_h,
+               self.trims_timestamp(), self.session.total_rows,
+               id(self.session))
+        if key == self._layout_key:
+            return self._bands
+
+        bands: list[_Band] = []
+        total = self.session.total_rows
+        row = self.top_row()
+        trim = self.trims_timestamp()
+        y = 0
+        while row < total and y < h:
+            # A screenful at a time: one `session.rows` call per 64 entries
+            # rather than per entry, which matters on the first paint after a
+            # seek, when none of them are in the text cache.
+            got = self.session.rows(row, LAYOUT_CHUNK)
+            if not got:
+                break
+            for r in got:
+                lines = self._row_lines(r, trim=trim)
+                self._remember(r, len(lines))
+                if not bands:
+                    # The top entry is lifted by however much of it has been
+                    # scrolled past. Clamped, because a scrollbar drag changes
+                    # `top_row` without touching `_top_line` and the new top
+                    # entry may be shorter than the old one.
+                    off = min(self._top_line, len(lines) - 1)
+                    y = -off * self._row_h
+                bands.append(_Band(row=r, y=y, lines=lines, row_h=self._row_h))
+                y += len(lines) * self._row_h
+                if y >= h:
+                    break
+            row = bands[-1].row.row + 1 if bands else row + len(got)
+
+        self._layout_key = key
+        self._bands = bands
+        return bands
+
+    def _band_at(self, y: int) -> _Band | None:
+        """The band covering viewport pixel `y`, or the nearest one."""
+        bands = self._layout()
+        if not bands:
+            return None
+        for band in bands:
+            if y < band.bottom:
+                return band
+        return bands[-1]
+
+    def _lines_between(self, lo: int, hi: int) -> int | None:
+        """
+        Display lines occupied by rows `[lo, hi)`, or None if that is too far
+        to be worth measuring -- see `LAYOUT_WALK_MAX`.
+        """
+        lo, hi = max(0, int(lo)), max(0, int(hi))
+        if hi <= lo:
+            return 0
+        if hi - lo > LAYOUT_WALK_MAX * self.visible_lines():
+            return None
+        lines = 0
+        at = lo
+        while at < hi:
+            got = self.session.rows(at, min(LAYOUT_CHUNK, hi - at))
+            if not got:
+                break
+            lines += sum(self._line_count(r) for r in got)
+            at += len(got)
+        return lines
+
+    def _origin_showing(self, last_row: int) -> tuple[int, int]:
+        """
+        The `(row, line)` that puts `last_row`'s **final** display line at the
+        bottom of the viewport.
+
+        A walk back from `last_row` rather than `last_row - visible_rows() + 1`,
+        which was the same number until an entry could be taller than one line
+        and is now short by the height of whatever is at the bottom of the
+        screen. Two callers need it and both were wrong without it: the tail
+        (a log ending in a forty-line stack trace would scroll to within
+        thirty-nine lines of its own last line and stop) and the scroll into
+        view on `set_current_row` (a page down over a trace left the cursor
+        below the bottom edge).
+
+        The line part is why this returns a pair. An entry taller than the
+        whole viewport -- a crash dump, which is exactly the sort of thing that
+        ends a log -- has to be entered part-way down, and a row on its own
+        cannot say so.
+        """
+        total = self.session.total_rows
+        if not total:
+            return (0, 0)
+        want = self.visible_lines()
+        end = max(0, min(int(last_row), total - 1)) + 1
+        lines = 0
+        row = end
+        measured = False
+        while row > 0:
+            start = max(0, row - LAYOUT_CHUNK)
+            got = self.session.rows(start, row - start)
+            if not got:
+                break
+            measured = True
+            for r in reversed(got):
+                lines += self._line_count(r)
+                if lines >= want:
+                    return (r.row, lines - want)
+            row = start
+        if not measured:
+            # The merge could not serve that part of the row space -- see
+            # `visible_rows` for when that happens. The uniform estimate is the
+            # pre-M8a answer and is right whenever heights cannot be known;
+            # collapsing the scrollbar's range to zero, which is what falling
+            # through to (0, 0) would do, is not.
+            return (max(0, end - want), 0)
+        return (0, 0)
+
+    def _tail_origin(self) -> tuple[int, int]:
+        """Where the end of the log sits -- `End`, and the scrollbar's top."""
+        return self._origin_showing(self.session.total_rows - 1)
+
+    def _tail_row(self) -> int:
+        """The entry part of `_tail_origin` -- the scrollbar's maximum."""
+        return self._tail_origin()[0]
 
     def _lane_area(self) -> int:
         k = len(self.session.sources)
@@ -490,17 +805,22 @@ class MergedLogView(QAbstractScrollArea):
         # O(rows x sources) in allocations for a palette that never changes.
         self._lane_colours = [QColor(s.colour) for s in self.session.sources]
         self._measure_columns()
-        page = self.visible_rows()
+        self._invalidate_layout()
         scale = self._scroll_scale
 
         vbar = self.verticalScrollBar()
         # Rounded *up*, not down. Flooring it means the maximum scrollbar value
-        # maps to a top row below `total - page`, which leaves the last
-        # `(total - page) % scale` rows of the file unreachable -- you can scroll
+        # maps to a top row below the last one worth being at, which leaves the
+        # last `last_top % scale` rows of the file unreachable -- you can scroll
         # to within seven rows of the end of an eight-billion-row merge and no
         # further. Rounding up costs at most a partly blank final screen, which
         # `rows()` already handles by returning short.
-        last_top = max(0, total - page)
+        #
+        # `_tail_row` and not `total - visible_rows()`: the two agree while
+        # every row is one line tall and differ by the height of whatever is at
+        # the end of the log once they are not.
+        last_top = self._tail_row()
+        page = self.visible_rows()
         vbar.setRange(0, -(-last_top // scale))
         vbar.setPageStep(max(1, page // scale))
         vbar.setSingleStep(1)
@@ -556,9 +876,49 @@ class MergedLogView(QAbstractScrollArea):
     def top_row(self) -> int:
         return int(self.verticalScrollBar().value()) * self._scroll_scale
 
-    def scroll_to_row(self, row: int) -> None:
-        row = max(0, min(int(row), max(0, self.session.total_rows - 1)))
-        self.verticalScrollBar().setValue(row // self._scroll_scale)
+    def top_line(self) -> int:
+        """Display lines of the top entry scrolled off the top (M8a)."""
+        return self._top_line
+
+    def _invalidate_layout(self) -> None:
+        """Drop the cached walk. Cheap, and forgetting it is a stale paint."""
+        self._layout_key = None
+        self._bands = []
+
+    def scroll_to_row(self, row: int, *, line: int = 0) -> None:
+        """
+        Put `row` at the top of the viewport.
+
+        `line` exists for the two callers that mean "part-way into that entry"
+        -- the wheel, and the scroll into view of a row whose entry is taller
+        than the viewport. Every other path leaves it at zero, because a seek
+        means "show me that row" and starting part-way down it answers a
+        different question.
+        """
+        total = self.session.total_rows
+        row = max(0, min(int(row), max(0, total - 1)))
+        line = max(0, int(line))
+        value = row // self._scroll_scale
+        if row >= total - self.visible_lines():
+            # Inside the last screenful, where the row asked for cannot be put
+            # at the top without scrolling past the end of the log. Clamping to
+            # the *tail origin* rather than to the scrollbar's maximum is what
+            # makes the last row reachable: at the maximum with no line offset
+            # the view shows one screenful of **lines** starting at an entry
+            # boundary, which under a tall entry near the end stops short of
+            # the final row. The test for that is `_tail_origin`'s whole
+            # reason for returning a pair.
+            floor_row, floor_line = self._tail_origin()
+            if (row, line) >= (floor_row, floor_line):
+                row, line = floor_row, floor_line
+                # Rounded *up*, the way `refresh` rounds the scrollbar's
+                # maximum and for the same reason: on a scaled scrollbar,
+                # flooring the tail leaves the top a row short of it and the
+                # last row of the merge out of reach.
+                value = -(-row // self._scroll_scale)
+        self._top_line = line
+        self.verticalScrollBar().setValue(value)
+        self._invalidate_layout()
         self.viewport().update()
 
     # ------------------------------------------------------------------
@@ -601,7 +961,10 @@ class MergedLogView(QAbstractScrollArea):
             return
         self._self_scroll += 1
         try:
-            self.scroll_to_row(max(0, total - self.visible_rows()))
+            # `_tail_origin`, so a log ending in a stack trace shows the end of
+            # the trace and not the top of it.
+            row, line = self._tail_origin()
+            self.scroll_to_row(row, line=line)
         finally:
             self._self_scroll -= 1
 
@@ -669,7 +1032,14 @@ class MergedLogView(QAbstractScrollArea):
         if row < top:
             self.scroll_to_row(row)
         elif row >= top + page:
-            self.scroll_to_row(row - page + 1)
+            # `_origin_showing` and not `row - page + 1`: that arithmetic
+            # assumed every entry between the two was one line tall, so a page
+            # down across a stack trace landed the cursor below the bottom
+            # edge. Walking back from the row puts its *last* line on the last
+            # line of the viewport, which is what "scroll it into view" means
+            # for something taller than a line.
+            top_row, top_line = self._origin_showing(row)
+            self.scroll_to_row(top_row, line=top_line)
         self.viewport().update()
         self.currentRowChanged.emit(row)
 
@@ -816,20 +1186,43 @@ class MergedLogView(QAbstractScrollArea):
         """
         Blit the viewport and repaint only the strip that was exposed.
 
-        Qt hands this the content delta (old value minus new). Scrolling the
-        viewport rather than invalidating it turns a three-row wheel step from a
-        56-row repaint into a three-row one -- measured 5.9 ms against 0.4 ms,
-        which is the difference between a scroll that is smooth at 4K and one
-        that is not (SPEC 14.1).
+        Scrolling the viewport rather than invalidating it turns a three-row
+        wheel step from a 56-row repaint into a three-row one -- measured 5.9 ms
+        against 0.4 ms, which is the difference between a scroll that is smooth
+        at 4K and one that is not (SPEC 14.1).
 
-        It only works when a scrollbar unit is one row and the move is smaller
-        than a screen; otherwise there is nothing worth preserving and a full
-        repaint is both simpler and no slower.
+        **`dy` is not used, and that is the M8a change.** Qt hands over the
+        delta in scrollbar units, which was the same thing as display lines
+        only while every entry was one line tall. The distance actually
+        travelled is the difference between where the last paint left the
+        origin and where the view is now, in display lines -- and since a
+        display line is always `_row_h` tall, that number times the line height
+        is the pixel delta, exactly.
+
+        Unknown or further than a screen, and there is nothing worth preserving:
+        a full repaint is simpler and no slower.
         """
-        if dx or self._scroll_scale != 1 or abs(dy) >= self.visible_rows():
+        self._invalidate_layout()
+        moved = None if dx or self._scroll_scale != 1 else self._lines_moved()
+        if moved is None or abs(moved) >= self.visible_lines():
             self.viewport().update()
         else:
-            self.viewport().scroll(0, dy * self._row_h)
+            self.viewport().scroll(0, -moved * self._row_h)
+
+    def _lines_moved(self) -> int | None:
+        """
+        Display lines between the last painted origin and the current one,
+        positive downward. None when it is too far to be worth measuring.
+        """
+        was_row, was_line = self._origin
+        row, line = self.top_row(), self._top_line
+        if row == was_row:
+            return line - was_line
+        if row > was_row:
+            span = self._lines_between(was_row, row)
+            return None if span is None else span + line - was_line
+        span = self._lines_between(row, was_row)
+        return None if span is None else line - was_line - span
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
         steps = event.angleDelta().y() / 120.0
@@ -843,9 +1236,60 @@ class MergedLogView(QAbstractScrollArea):
             return
         lines = int(-steps * theme.WHEEL_LINES)
         if lines:
-            bar = self.verticalScrollBar()
-            bar.setValue(bar.value() + lines)
+            self.scroll_by_lines(lines)
         event.accept()
+
+    def scroll_by_lines(self, lines: int) -> None:
+        """
+        Scroll `lines` **display** lines, down for positive.
+
+        The wheel's unit, and the reason `_top_line` exists: before M8a a wheel
+        step was three scrollbar units, which was three lines because a row was
+        a line. With a forty-line stack trace on screen, three entries can be a
+        hundred lines, so the wheel would leap over exactly the content it was
+        asked to scroll through. Walking entries and keeping the remainder as a
+        line offset makes a notch a notch again.
+        """
+        total = self.session.total_rows
+        if not total or not lines:
+            return
+        row, off = self.top_row(), self._top_line
+        if lines > 0:
+            floor = self._tail_origin()
+            while lines > 0 and row <= floor[0]:
+                room = self._height_in_lines(row) - off
+                if lines < room:
+                    off += lines
+                    break
+                lines -= room
+                row, off = row + 1, 0
+            if (row, off) > floor:
+                # Past the last place worth being. Clamping to the tail rather
+                # than to the last row keeps the end of a trailing stack trace
+                # reachable -- see `_tail_origin`.
+                row, off = floor
+        else:
+            while lines < 0:
+                if off > 0:
+                    step = min(off, -lines)
+                    off -= step
+                    lines += step
+                    continue
+                if row == 0:
+                    break
+                row -= 1
+                off = self._height_in_lines(row)
+                # Landed on the *bottom* of the entry above; the loop above
+                # then walks up inside it on the next turn.
+                step = min(off, -lines)
+                off -= step
+                lines += step
+        self.scroll_to_row(row, line=off)
+
+    def _height_in_lines(self, row: int) -> int:
+        """Display lines of one row, by number. One fetch, usually cached."""
+        got = self.session.rows(int(row), 1)
+        return self._line_count(got[0]) if got else 1
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         key = event.key()
@@ -918,13 +1362,19 @@ class MergedLogView(QAbstractScrollArea):
 
         # Only the damaged band, not the whole viewport. With `scrollContentsBy`
         # blitting, a wheel step damages three rows and this paints three rows.
+        #
+        # Picked out of the layout rather than divided out of the damage rect:
+        # `y // _row_h` was the row only while every row was one line tall. The
+        # layout is walked once a frame and is also what `visible_rows` and
+        # `row_at_point` read, so this costs nothing it was not already paying.
         damage = event.rect()
-        first = max(0, damage.top() // self._row_h)
-        last = damage.bottom() // self._row_h
         top = self.top_row()
-        rows = self.session.rows(top + first, last - first + 1)
+        bands = [b for b in self._layout()
+                 if b.bottom > damage.top() and b.y <= damage.bottom()]
+        rows = [b.row for b in bands]
+        self._origin = (top, self._top_line)
         self._paint_count += 1
-        self._last_painted = len(rows)
+        self._last_painted = sum(len(b.lines) for b in bands)
 
         text_right = self.viewport().width() - self._right_area()
         xoff = -int(self.horizontalScrollBar().value())
@@ -956,39 +1406,50 @@ class MergedLogView(QAbstractScrollArea):
         height = self.viewport().height()
         row_h = self._row_h
 
-        # Styled once per row, before the passes. Pass 1 needs the background
-        # and pass 3 the foreground, and the scan is memoised per text anyway,
-        # but doing it here keeps the two passes in step by construction: a row
-        # cannot end up with one rule's background under another rule's text.
-        trim = self.trims_timestamp()
-        texts = [self._row_text(r, trim=trim) for r in rows]
-        styles = [self.highlights.style_of(t) for t in texts]
+        # Styled once per *display line*, before the passes. Pass 1 needs the
+        # background and pass 4 the foreground, and the scan is memoised per
+        # text anyway, but doing it here keeps the two passes in step by
+        # construction: a line cannot end up with one rule's background under
+        # another rule's text.
+        #
+        # Per line and not per entry, which is both cheaper and more useful: the
+        # count is bounded by the lines on screen either way, and a rule or a
+        # search term that matches `at com.example.Thing` now colours the line
+        # it matched instead of the whole trace or nothing at all.
+        styles = [[self.highlights.style_of(t) for t in b.lines] for b in bands]
         if self._find is not None:
             # After the rules, never instead of them: a hit has to be visible
             # on a row a rule has already coloured (see `_with_find`).
-            styles = [self._with_find(st, t, r.row)
-                      for st, t, r in zip(styles, texts, rows, strict=True)]
+            styles = [[self._with_find(st, t, b.row.row)
+                       for st, t in zip(row_styles, b.lines, strict=True)]
+                      for row_styles, b in zip(styles, bands, strict=True)]
 
         # Pass 1 -- row backgrounds and the severity mark, which is a solid bar
         # in the left gutter so severity is findable by eye without reading the
         # level word (FR-11).
+        # The whole of an entry's block, not its first line: a stack trace is
+        # one tinted band with one tall severity bar beside it, which is what
+        # makes it findable by eye from across the window. The rule background
+        # is taken from the *first* line's style for the same reason -- the
+        # entry is one thing, and a band striped by which of its lines happened
+        # to match would read as several.
         painter.setClipRect(QRect(0, 0, text_right, height))
-        for i, r in enumerate(rows, start=first):
-            y = i * row_h
+        for band, row_styles in zip(bands, styles, strict=True):
+            r, y, block = band.row, band.y, band.height
             if sel_lo <= r.row <= sel_hi:
-                painter.fillRect(QRect(0, y, text_right, row_h), self._sel)
+                painter.fillRect(QRect(0, y, text_right, block), self._sel)
             else:
                 # A rule's own background wins over the severity tint: the user
                 # wrote the rule to make these rows stand out, and the tint is
                 # a default they are overriding.
-                rule_bg = styles[i - first].line.bg
+                rule_bg = row_styles[0].line.bg
                 tint = (self._colour(rule_bg) if rule_bg
                         else self._sev_bg.get(r.severity))
                 if tint is not None:
-                    painter.fillRect(QRect(0, y, text_right, row_h), tint)
+                    painter.fillRect(QRect(0, y, text_right, block), tint)
             if r.severity:
                 painter.fillRect(
-                    QRect(0, y, MARK_GUTTER - 2, row_h),
+                    QRect(0, y, MARK_GUTTER - 2, block),
                     self._sev.get(r.severity, self._dim),
                 )
 
@@ -996,14 +1457,23 @@ class MergedLogView(QAbstractScrollArea):
         # file, not its position in the merged view (FR-29a). Right-aligned, so
         # the digits of a six-figure number line up with a three-figure one and
         # the column reads as numbers rather than as text.
+        #
+        # A multi-line entry numbers **every** line, counting up from its own:
+        # its continuation lines are contiguous in the file by construction, so
+        # `line_no + k` is where that line of the trace actually is, which is
+        # the number you quote in a ticket. Drawn dimmer than the first, so the
+        # entry still reads as one record with a body.
         if self._line_no_w:
             painter.setClipRect(QRect(0, 0, msg_left, height))
-            painter.setPen(self._dim)
             right_edge = self._left_gutter - PAD
-            for i, r in enumerate(rows, start=first):
-                digits = f"{r.line_no:,}"
-                painter.drawText(right_edge - len(digits) * self._char_w,
-                                 i * row_h + baseline_adjust, digits)
+            for band in bands:
+                r = band.row
+                for k in range(len(band.lines)):
+                    painter.setPen(self._dim if k == 0 else self._grid)
+                    digits = f"{r.line_no + k:,}"
+                    painter.drawText(
+                        right_edge - len(digits) * self._char_w,
+                        band.y + k * row_h + baseline_adjust, digits)
 
         # Pass 3 -- timestamps, frozen against horizontal scroll. Dimmed when the
         # timestamp was inferred rather than read from the file (SPEC 4.5),
@@ -1017,43 +1487,62 @@ class MergedLogView(QAbstractScrollArea):
             # fetch. One `row_to_time` for the whole band, served by the merge's
             # block cache, rather than a row of rows nobody is going to draw.
             previous = None
-            start_row = top + first
+            start_row = rows[0].row if rows else top
             if self._time.needs_previous and start_row > 0:
                 previous = self.session.row_to_time(start_row - 1)
-            for i, r in enumerate(rows, start=first):
+            # On the entry's first line only. The continuation lines of a stack
+            # trace have no time of their own -- they were written in the same
+            # breath as the line above them -- and a column of repeated
+            # timestamps would say they did.
+            for band in bands:
+                r = band.row
                 painter.setPen(inferred if r.inferred else normal)
                 painter.drawText(
-                    stamp_x, i * row_h + baseline_adjust,
+                    stamp_x, band.y + baseline_adjust,
                     self._time.render(r.ts, previous),
                 )
                 previous = r.ts
 
         # Pass 4 -- messages, the only thing that scrolls horizontally (FR-36a),
         # styled by the highlight rules (FR-30).
+        # Every line of every entry, each at its own baseline, sliced to the
+        # visible character window exactly as a single-line row was -- which is
+        # what keeps a trace of 4000-character lines off the frame budget
+        # (SPEC 9.3). An entry of one line, which is nearly all of them, runs
+        # the same code it ran before M8a with a loop of one around it.
         painter.setClipRect(QRect(msg_left, 0, msg_width, height))
-        for i, r in enumerate(rows, start=first):
-            st = styles[i - first]
-            text = texts[i - first]
-            baseline = i * row_h + baseline_adjust
+        for band, row_styles in zip(bands, styles, strict=True):
+            r = band.row
+            for k, (st, text) in enumerate(zip(row_styles, band.lines,
+                                               strict=True)):
+                y = band.y + k * row_h
+                if y + row_h <= damage.top() or y > damage.bottom():
+                    # A tall entry can reach well past a three-line damage
+                    # band, and the rest of its lines are already on the screen
+                    # -- the clip would discard them, but only after the glyphs
+                    # had been rasterised.
+                    continue
+                baseline = y + baseline_adjust
 
-            # A `line` rule's colour beats the severity colour, for the same
-            # reason its background does. With no rule, severity still decides,
-            # so a file with highlighting switched off looks as it did at M3.
-            pen = (self._colour(st.line.fg) if st.line.fg
-                   else self._sev_text.get(r.severity, self._fg))
-            face = self._face(st.line.bold, st.line.italic)
+                # A `line` rule's colour beats the severity colour, for the
+                # same reason its background does. With no rule, severity still
+                # decides, so a file with highlighting switched off looks as it
+                # did at M3.
+                pen = (self._colour(st.line.fg) if st.line.fg
+                       else self._sev_text.get(r.severity, self._fg))
+                face = self._face(st.line.bold, st.line.italic)
 
-            if not st.spans:
-                painter.setPen(pen)
-                if face is not base_face:
-                    painter.setFont(face)
-                painter.drawText(msg_x, baseline, text[skip:skip + span])
-                if face is not base_face:
-                    painter.setFont(base_face)
-            else:
-                self._paint_segments(painter, st, text, pen, face, base_face,
-                                     baseline, msg_x, skip, span, row_h,
-                                     i * row_h)
+                if not st.spans:
+                    painter.setPen(pen)
+                    if face is not base_face:
+                        painter.setFont(face)
+                    painter.drawText(msg_x, baseline, text[skip:skip + span])
+                    if face is not base_face:
+                        painter.setFont(base_face)
+                else:
+                    self._paint_segments(painter, st, text, pen, face,
+                                         base_face, baseline, msg_x, skip,
+                                         span, row_h, y)
 
         # Pass 5 -- the frozen right-hand columns: the alias (FR-29) and the
         # source lanes (FR-28, SPEC 9.2). Both answer the same question -- which
@@ -1064,26 +1553,30 @@ class MergedLogView(QAbstractScrollArea):
 
         if self._alias_w:
             painter.setPen(self._dim)
-            for i, r in enumerate(rows, start=first):
+            for band in bands:
+                r = band.row
                 alias = self._aliases[r.source] if r.source < len(self._aliases) else ""
                 if len(alias) > ALIAS_CHARS_MAX:
                     # Elided from the left: the distinguishing part of a name
                     # is nearly always at the end (`service-2`, `app.3.log`).
                     alias = "\u2026" + alias[-(ALIAS_CHARS_MAX - 1):]
-                painter.drawText(x, i * row_h + baseline_adjust, alias)
+                painter.drawText(x, band.y + baseline_adjust, alias)
             x += self._alias_w
 
+        # The lane runs the height of the entry, so the trace and the line that
+        # threw it are visibly from the same file -- the question the lane
+        # exists to answer, asked of a row that is now forty lines tall.
         lane_x = x + PAD
         pitch = self.lane_pitch
-        for i, r in enumerate(rows, start=first):
-            y = i * row_h
+        for band in bands:
+            r, y, block = band.row, band.y, band.height
             for s_i, colour in enumerate(lanes):
                 lx = lane_x + s_i * (pitch + LANE_GAP)
                 if s_i == r.source:
-                    painter.fillRect(QRect(lx, y, pitch, row_h), colour)
+                    painter.fillRect(QRect(lx, y, pitch, block), colour)
                 else:
                     painter.fillRect(
-                        QRect(lx, y + row_h // 2, pitch, 1), self._grid
+                        QRect(lx, y + block // 2, pitch, 1), self._grid
                     )
 
         painter.end()
@@ -1176,23 +1669,15 @@ class MergedLogView(QAbstractScrollArea):
             painter.setFont(base_face)
 
     @staticmethod
-    def _row_text(row, *, trim: bool = True) -> str:
+    def _row_lines(row, *, trim: bool = True) -> list[str]:
         """
-        What a row shows in the message column.
+        What a row shows in the message column, one string per display line.
 
-        Two things happen here. A leading timestamp is trimmed when the column
-        beside it is showing that same value (SPEC 9.5). And a multi-line entry
-        shows its first physical line with a marker: `drawText` does not wrap on
-        a newline, it draws one as a glyph, so passing the whole entry runs the
-        continuation lines on to the end of the first, which is both wrong and
-        unreadable. Rows are a uniform height by design (SPEC 9.1); the rest of
-        an entry is reached by expanding it.
+        `session.rowshape` and not a method of its own, because the minimap
+        measures the same lines this paints and the two must not be able to
+        disagree -- see that module.
         """
-        text = row.message if trim else row.text
-        if not row.multiline:
-            return text
-        head, _, _ = text.partition("\n")
-        return theme.MULTILINE_MARK + head.rstrip("\r")
+        return display_lines(row, trim=trim)
 
     def _paint_placeholder(self, painter: QPainter) -> None:
         painter.setPen(self._dim)
@@ -1206,7 +1691,18 @@ class MergedLogView(QAbstractScrollArea):
     # ------------------------------------------------------------------
 
     def row_at_point(self, y: int) -> int:
-        return self.top_row() + int(y) // self._row_h
+        """
+        The row under a click. A walk of the layout rather than a division,
+        because a division assumes every row is the same height.
+
+        Clicking anywhere in a stack trace selects the entry it belongs to,
+        which is the honest answer: the entry is the unit that gets copied,
+        bookmarked and cited (D9).
+        """
+        band = self._band_at(int(y))
+        if band is None:
+            return self.top_row()
+        return band.row.row
 
     def visible_span(self) -> tuple[int, int]:
         return self.top_row(), self.top_row() + self.visible_rows()

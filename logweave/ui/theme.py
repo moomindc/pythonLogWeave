@@ -50,6 +50,20 @@ forty the gutter would be wider than most of the messages.
 ROW_PADDING = 2
 """Pixels added to the font height for the row pitch. Legibility against density."""
 
+MINIMAP_PX_PER_LINE = 4
+"""
+Pixel rows a display line gets on the minimap (SPEC 8.3, M8a).
+
+Four, which on an 800-pixel strip is two hundred lines -- about four times what
+the view shows at a readable font size. That ratio is what makes the strip
+worth looking at: enough context to see a stack trace whole, enough resolution
+that a line is still a mark rather than a hairline.
+
+The reader can change it, down to one and up to `strips.ZOOM_MAX`, or choose
+`strips.FIT` for the pre-M8a strip that compresses the whole merge into the
+widget's height.
+"""
+
 STRIP_WIDTH = 64
 """
 Width of each overview strip in pixels (SPEC 8, FR-32, FR-33).
@@ -94,7 +108,12 @@ can show them at all.
 """
 
 WHEEL_LINES = 3
-MULTILINE_MARK = "⏎ "   # RETURN SYMBOL, for an entry with continuation lines
+"""
+Display lines a wheel notch moves (SPEC 9.1, M8a).
+
+*Lines*, not entries: a notch over a forty-line stack trace has to read through
+it rather than leap it, which is what `MergedLogView._top_line` is for.
+"""
 
 ASSUMED_COLUMNS = 400
 """

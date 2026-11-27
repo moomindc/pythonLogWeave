@@ -35,11 +35,33 @@ dependencies = [
 [project.optional-dependencies]
 # The GUI (layer 5). Separated so the engine stays installable and testable
 # without a 150MB Qt download; see SPEC 16.
-gui = ["PySide6>=6.10.1", "tomlkit>=0.13", "watchdog>=4.0", "keyring>=25.0"]
-# Remote sources (FR-7 / D14).
-ssh = ["paramiko>=3.4"]
+#
+# Trimmed at M9, when the licence manifest (SPEC 16.1) asked what the build
+# actually ships and found three declarations that nothing imports. Each had
+# already been overtaken by a decision recorded elsewhere, so they were
+# declarations of intent sitting in the place that means "install this":
+#
+#   tomlkit   SPEC 12.1 was amended at M8 to use `tomllib` plus this project's
+#             own emitter -- see logweave/profile/toml_io.py, which explains
+#             why. Keeping it declared downloaded a 400KB parser nothing
+#             imported, and obliged the manifest to report its terms.
+#   watchdog  SPEC 7 lists it for the Linux/macOS watch path, where Windows
+#             uses the poller. Belongs with that path when it is built; on a
+#             Windows-first v1 it is unused.
+#   keyring   NFR-26, which is about SSH credentials, so it moves to `ssh`
+#             below with the feature it serves.
+#
+# None of this is a change of plan: each returns with the code that uses it.
+# An unused dependency is not free -- it is bytes in a 158MB bundle, a download
+# for every installer, and one more set of licence terms to carry.
+gui = ["PySide6>=6.10.1"]
+# Remote sources (FR-7 / D14), with the credential vault NFR-26 requires.
+ssh = ["paramiko>=3.4", "keyring>=25.0"]
 dev = ["pytest>=8.0", "ruff>=0.6"]
-all = ["logweave[gui,ssh,dev]"]
+# Freezing a standalone exe (tools/build_exe.py). Not in `dev`: only a release
+# machine needs it, and the `core` CI job must stay a numpy-only install.
+build = ["pyinstaller>=6.16"]
+all = ["logweave[gui,ssh,dev,build]"]
 
 [project.urls]
 Homepage = "https://github.com/moomindc/pythonLogWeave"
@@ -50,6 +72,18 @@ logweave = "logweave.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["logweave*"]
+
+# The application icon is loaded at runtime by `ui.app` (title bar, alt-tab,
+# and the taskbar via the Application User Model ID it sets), so it has to
+# survive `pip install` and not only the frozen build, which gets it through
+# `tools/build_exe.py`'s --add-data.
+# The licence texts are package data for the same reason, and for a stricter
+# one: SPEC 16.1 requires Qt's LGPL text to be reachable from About, so it has
+# to survive every way LogWeave is installed, not only the release zip. The
+# generated THIRD-PARTY-LICENSES.txt is matched too -- it is absent from a
+# checkout and written into the build by `tools/build_exe.py`.
+[tool.setuptools.package-data]
+logweave = ["ui/*.ico", "licenses/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

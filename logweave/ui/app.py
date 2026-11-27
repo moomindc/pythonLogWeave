@@ -16,12 +16,54 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from .. import profile as pf
 from ..source import poller
 from . import settings
 from .mainwindow import MainWindow
+
+ICON = Path(__file__).with_name("logweave.ico")
+"""
+The window, taskbar and alt-tab icon, beside the module that loads it.
+
+`Path(__file__).with_name` rather than `importlib.resources` because it is the
+one form that works unchanged in all three layouts this runs in: a source
+checkout; an installed wheel, where `pyproject.toml` ships `ui/*.ico` as
+package data; and the frozen build, where PyInstaller rewrites `__file__` to a
+notional path inside the bundle and `tools/build_exe.py` puts the file there
+with `--add-data`.
+"""
+
+
+def _identify(app: QApplication) -> None:
+    """
+    Give the process its own icon, rather than the one of whatever launched it.
+
+    Two mechanisms, because Windows draws the icon from two places and the exe
+    resource that `--icon` writes covers neither of them here:
+
+    * `setWindowIcon` is what Qt paints in the title bar and in alt-tab.
+    * The *taskbar* button is grouped and drawn by an Application User Model
+      ID, which a process inherits from its host. Without setting one,
+      `python -m logweave` is a Python icon on the taskbar however the window
+      is decorated -- the icon belongs to `python.exe`, not to us.
+
+    Both are cosmetic, so both fail quietly: a wheel built before the
+    package-data entry has no icon to load, and `shell32` has no such call on
+    a non-Windows host.
+    """
+    if ICON.exists():
+        app.setWindowIcon(QIcon(str(ICON)))
+    if sys.platform == "win32":
+        import ctypes
+
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "LogWeave.LogWeave")
+        except (AttributeError, OSError):
+            pass
 
 
 def split_arguments(args: list[str]) -> tuple[list[Path], list[Path]]:
@@ -85,6 +127,10 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("LogWeave")
     app.setApplicationDisplayName("LogWeave")
     app.setOrganizationName("LogWeave")
+    # Before the first window exists: an Application User Model ID set after
+    # one is on screen does not move the taskbar button already grouped under
+    # the old one.
+    _identify(app)
 
     window = MainWindow()
     window.show()

@@ -190,7 +190,11 @@ def bench_strips(session: Session, height: int, n: int = 60) -> dict[str, float]
     rng = random.Random(5)
 
     def repaint():
-        """A scroll: the box moves, the aggregation is memoised."""
+        """
+        A scroll. Two different costs since M8a: on the timeline the box moves
+        over a memoised histogram, while the minimap rebuilds its window --
+        measuring the text map as it is actually used, which is during a drag.
+        """
         for s, img in zip(strips, images, strict=True):
             s.set_viewport(rng.randrange(max(1, rows - 60)), 60)
             s.render(img)
@@ -206,7 +210,8 @@ def bench_strips(session: Session, height: int, n: int = 60) -> dict[str, float]
     both_reagg = time_ms(reaggregate, n)
 
     # One strip on its own, so the per-strip cost is attributable rather than
-    # halved on an assumption.
+    # halved on an assumption. The minimap, deliberately: it is the expensive
+    # one now that a scroll re-measures the text under the window (SPEC 8.3).
     one = strips[0]
     one_img = images[0]
 
@@ -224,13 +229,73 @@ def bench_strips(session: Session, height: int, n: int = 60) -> dict[str, float]
     # screen, so a 2160px request on a 1080p display silently measures a
     # 1080px strip. Reported rather than assumed, because a strip's cost is
     # linear in its height and a clamped row would read as free scaling.
+    # `repaint_one` is the minimap alone -- a text-map window rebuild plus the
+    # blit, which is the frame NFR-5 has to fit while the strip is dragged.
     return {"repaint_one": single, "repaint_both": both_repaint,
             "reaggregate_both": both_reagg, "height": float(actual)}
 
 
+DEFAULT_ENTRIES = 500_000
+"""
+Entries per synthetic file, by default.
+
+**Raised from 20,000 after that default hid a 25x breach of NFR-5.**
+`Session.rows` was masking three whole `flags` arrays per row, so the cost of
+drawing one screen was proportional to the entries in the *source*. The README
+records four measurements of it:
+
+    20,000 entries a source       51 us a row
+    250,000                     0.50 ms
+    2,520,846                   8.11 ms      (389 ms for a 48-row repaint)
+    25,000,000                  79.6 ms
+
+which is 2.0-3.2 us a row per thousand entries throughout -- near-linear, with
+no size at which it flattens. At the old default it was 2.5 ms of a 48-row
+repaint: ~18% of M3's 13.6 ms, not noise but not a flag either, and it landed
+in a harness whose whole purpose is attributing frame time to *glyphs*. A
+green bench and a green suite both reported nothing wrong for eight
+milestones.
+
+500,000 is the smallest round size at which a reintroduction is unmissable:
+that rate puts it at **1.0-1.6 ms a row**, six to nine times the ~180 us
+baseline this harness measures. It costs about a minute to run; 20,000 took
+26 s, which was not worth the blindness.
+
+A timing test can only ever be a backstop here, so it is not the primary
+guard: `tests/unit/test_rowcost.py` asserts the *shape* of the access instead
+-- a `FileIndex` whose column properties raise on use must still serve
+`rows()` -- which is sensitive without being slow or flaky.
+"""
+
+COST_PER_1K_US = (2.0, 3.2)
+"""
+The recorded cost of the SPEC 14.1i defect, in us a row per 1000 entries.
+
+The range is the spread across all four of the README's measurements of it
+(2.55, 2.00, 3.22, 3.18 over 20k to 25 M entries), not a fitted line. Printed
+as a range for that reason: it is near-linear rather than linear, and a single
+coefficient would imply a precision the measurements do not carry.
+"""
+
+SIZE_BLIND_BELOW = 200_000
+"""
+Below this, say so rather than print a number that cannot carry the claim.
+
+Not a sharp edge. At 200,000 entries the recorded rate puts a reintroduced
+defect at 400-640 us a row, still well outside the 1-13% run-to-run spread
+this harness shows on its per-row figure; by 20,000 it is 40-64 us, which is
+not. The README's own table has 250,000 at 0.50 ms a row, measured, which is
+the nearest thing to a calibration point for this line.
+"""
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--entries", type=int, default=20_000)
+    ap.add_argument("--entries", type=int, default=DEFAULT_ENTRIES,
+                    help=f"entries per synthetic file "
+                         f"(default: {DEFAULT_ENTRIES:,}). Lower is faster and "
+                         f"blind to any cost that scales with how much log is "
+                         f"open -- see DEFAULT_ENTRIES in this file")
     ap.add_argument("--out", type=Path, default=None,
                     help="where to put the synthetic logs (default: a temp dir)")
     args = ap.parse_args(argv)
@@ -292,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
               f"{delta:>+7.2f} ms {on['spans']:>10.0f}")
     print()
 
-    print(f"{'overview strips (M5)':<24} {'tall':>7} {'1 repaint':>10} "
+    print(f"{'overview strips (M5, M8a)':<24} {'tall':>7} {'1 repaint':>10} "
           f"{'2 repaint':>10} {'2 re-aggregate':>15}")
     print("-" * 68)
     worst_strip = 0.0
@@ -304,18 +369,54 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{str(height) + 'px asked':<24} {r['height']:>5.0f}px "
               f"{r['repaint_one']:>7.3f} ms {r['repaint_both']:>7.3f} ms "
               f"{r['reaggregate_both']:>12.3f} ms{clamped}")
-        worst_strip = max(worst_strip, r["reaggregate_both"])
+        # Both, not just the re-aggregation: since M8a a minimap scroll
+        # re-measures the text under the window, so the dearest strip frame is
+        # no longer guaranteed to be the one that rebuilds the histogram.
+        worst_strip = max(worst_strip, r["reaggregate_both"], r["repaint_both"])
     session.close()
     print()
 
     print(f"budget {BUDGET_MS:.0f} ms a frame (NFR-5).")
     print(f"worst strip cost {worst_strip:.2f} ms "
           f"= {BUDGET_MS / max(worst_strip, 1e-9):.0f}x under budget "
-          f"(both strips, re-aggregating: risk R3).")
+          f"(both strips, whichever of re-aggregating and scrolling is "
+          f"dearer: risk R3).")
     print(f"worst scroll step {worst_step:.2f} ms "
           f"= {BUDGET_MS / worst_step:.0f}x under budget.")
     print("A full repaint is a seek or a resize, not a scroll; it exceeds the")
     print("budget above roughly 70 visible rows. See SPEC 14.1.")
+
+    # What this run could not have seen. Printed every time, because the
+    # harness's blind spot is exactly what let the SPEC 14.1i defect live for
+    # eight milestones -- a number with no statement of its sensitivity reads
+    # as a clean bill of health.
+    print()
+    print(f"sensitivity: {args.entries:,} entries a file.")
+    # The derived range is anchored on the README's four measurements of the
+    # defect, which run 2.0-3.2 us a row per thousand entries from 20,000 to
+    # 25 M. Both ends are printed rather than a fitted coefficient, because
+    # near-linear is what the data supports and no more than that. Anchoring
+    # this on the merged row count instead of entries a source is the easy
+    # mistake, and it understates the cost by ~8x.
+    print("  The dearest defect this harness ever missed scaled with the")
+    print("  entries in a source: whole-array masking in Session.rows cost")
+    print("  51 us a row at 20,000 entries and 8.11 ms at 2.5 M, a steady")
+    print("  2.0-3.2 us per thousand entries with no size at which it")
+    print("  flattens (SPEC 14.1i). The per-row figures above are only as")
+    print("  meaningful as this corpus is large.")
+    lo = COST_PER_1K_US[0] * args.entries / 1000
+    hi = COST_PER_1K_US[1] * args.entries / 1000
+    print(f"  Here that would be {lo:,.0f}-{hi:,.0f} us a row.", end=" ")
+    if args.entries < SIZE_BLIND_BELOW:
+        print("THIS RUN IS TOO SMALL TO")
+        print("  SEE IT against its own spread -- re-run at --entries")
+        print(f"  {DEFAULT_ENTRIES:,} before trusting a pass here.")
+    else:
+        print("That fails the run")
+        print("  rather than hiding in it.")
+    print("  Either way the shape of that access is asserted directly, and")
+    print("  cheaply, by tests/unit/test_rowcost.py -- a timing test is the")
+    print("  backstop here, not the guard.")
 
     app.quit()
     return 0

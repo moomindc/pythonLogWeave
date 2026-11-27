@@ -327,25 +327,31 @@ def selected(view, lo: int, hi: int) -> None:
     view.set_current_row(hi, extend=True)
 
 
-def copied_text(view, *, annotated: bool) -> str:
+def copied(do_copy) -> str:
     """
-    Copy, let Qt settle, and read the clipboard back.
+    Copy, and read back what landed.
 
-    The event-loop turn is the point. Qt takes ownership of the Windows
-    clipboard when it writes to it, and writing a *second* time re-takes that
-    ownership -- which sends the previous owner (this same process) a
-    `WM_DESTROYCLIPBOARD`, and Qt's handler for it drops the data it is
-    holding. The message is posted, not delivered inline, so with no event loop
-    running it arrives after the test has already read the clipboard and the
-    read comes back empty.
-
-    The application always has an event loop, so only a test can see this. Use
-    this helper rather than reading the clipboard directly whenever a test
-    copies more than once.
+    No draining, no retrying and no event loop. `tests/ui/conftest.py` gives
+    every test a `FakeClipboard`, which removes the three Windows mechanisms
+    that made this need any of those -- that docstring is where the history
+    is, and it is worth reading before adding a pump back here.
     """
-    view.copy_selection(annotated=annotated)
-    QGuiApplication.processEvents()
+    do_copy()
     return QGuiApplication.clipboard().text()
+
+
+def copied_text(view, *, annotated: bool) -> str:
+    """Copy through the view's annotated/plain API and read the result."""
+    return copied(lambda: view.copy_selection(annotated=annotated))
+
+
+def copied_plain(view) -> str:
+    return copied(lambda: view.copy_selection_plain())
+
+
+def copied_by(action) -> str:
+    """Copy by triggering a menu action, and read the result."""
+    return copied(action.trigger)
 
 
 def test_copy_with_attribution_names_the_file_and_line(window, view):
@@ -354,8 +360,7 @@ def test_copy_with_attribution_names_the_file_and_line(window, view):
     reason to merge files is to be able to say which one a row came from.
     """
     selected(view, 0, 3)
-    view.copy_selection(annotated=True)
-    text = QGuiApplication.clipboard().text()
+    text = copied_text(view, annotated=True)
 
     for r in window.session.rows(0, 4):
         name = Path(window.session.sources[r.source].meta.origin).name
@@ -369,15 +374,14 @@ def test_copy_plain_gives_the_lines_as_they_appear_in_their_own_files(window, vi
     line by line, because an entry's own text may span several lines.
     """
     selected(view, 0, 3)
-    view.copy_selection_plain()
+    copied = copied_plain(view)
     rows = window.session.rows(0, 4)
-    assert QGuiApplication.clipboard().text() == "\n".join(r.text for r in rows)
+    assert copied == "\n".join(r.text for r in rows)
 
 
 def test_plain_text_carries_no_attribution(window, view):
     selected(view, 0, 2)
-    view.copy_selection_plain()
-    plain = QGuiApplication.clipboard().text()
+    plain = copied_plain(view)
     for s in window.session.sources:
         assert Path(s.meta.origin).name not in plain
 
@@ -402,6 +406,7 @@ def test_both_copy_modes_report_how_many_rows_went(view):
     view.copy_selection(annotated=True)
     view.copy_selection_plain()
     assert counts == [3, 3]
+    # This test reads no clipboard, only the count each copy reports.
 
 
 def test_both_copy_modes_are_in_the_edit_menu_with_their_own_shortcut(window):
@@ -409,9 +414,9 @@ def test_both_copy_modes_are_in_the_edit_menu_with_their_own_shortcut(window):
     assert window.copy_act.shortcut() != window.copy_plain_act.shortcut()
 
     selected(window.view, 1, 1)
-    window.copy_plain_act.trigger()
+    copied = copied_by(window.copy_plain_act)
     row = window.session.rows(1, 1)[0]
-    assert QGuiApplication.clipboard().text() == row.text
+    assert copied == row.text
 
 
 def test_the_plain_mode_is_capped_too(view, monkeypatch):

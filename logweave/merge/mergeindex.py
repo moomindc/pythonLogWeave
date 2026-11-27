@@ -30,7 +30,10 @@ tie-breaking.
 
 from __future__ import annotations
 
+import os
 from collections import OrderedDict
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -77,6 +80,48 @@ of a pixel -- and for any merge under 4096 rows the step is one and the table
 is exact.
 """
 
+
+BUILD_WINDOW_ROWS = 1_000_000
+"""
+Target rows per window in the parallel build (SPEC 6.3).
+
+**A different quantity from `WINDOW_ROWS`, which they used to share.** That one
+is how far ahead the sequential `_scan` reads per source before it commits a
+prefix; this one is how finely the span is cut for the workers, and the two pull
+opposite ways. Measured at 2.0 M rows and 8 threads, cutting finer costs time
+rather than saving it -- 5 windows of 400k came in at 74 ms against 235 ms for
+160 of 12.5k -- because each window pays its own per-source searches, slices,
+concatenate and a pass per source to locate its rows, and many small NumPy calls
+mean more GIL hand-offs rather than more parallelism.
+
+So windows want to be as large as memory allows, and 1M rows is where SPEC 6.3
+put the bound: a window holds `(ts, source, position)` for its rows while it
+sorts them, about 24 bytes a row, so ~24MB a worker and ~190MB across eight
+against NFR-7's 500MB steady state. Growing them with the row count instead
+would reach 300MB a worker at 100M rows.
+"""
+
+CUT_CANDIDATES_MAX = 4096
+"""
+Cut-point candidates sampled per source in `_build_windows`.
+
+Bounds the window search on a very large merge: at 50 sources
+(NFR-14) this is at most ~205k candidate times to sort and rank,
+a few milliseconds, and it still offers four cuts per window for
+a 100M-row build. Without a cap the candidate set grows with the
+row count and the search stops being free.
+"""
+
+BUILD_WORKERS_MAX = 8
+"""
+Threads `build_checkpoints` will use at most (SPEC 6.3).
+
+Capped rather than taken from `cpu_count()` because the build goes
+memory-bandwidth-bound once a few cores are reading -- the same ceiling SPEC 5.3
+measured for indexing, where four workers bought 2.21x of a possible 4 -- and
+because each worker holds its own window's `(ts, source, position)` arrays while
+it sorts them, so peak transient memory is per thread, not per build.
+"""
 
 @dataclass
 class MergeSource:
@@ -387,10 +432,34 @@ class MergeIndex:
         D2 / FR-18. Skew lives here and not in the index precisely so that
         correcting a clock costs a checkpoint rebuild rather than a re-index.
         """
-        if self.sources[source].skew_us == skew_us:
-            return
-        self.sources[source].skew_us = skew_us
-        self.build_checkpoints()
+        self.set_skews({source: skew_us})
+
+    def set_skews(self, skews: Mapping[int, int]) -> None:
+        """
+        Several sources' offsets at once, for **one** checkpoint rebuild.
+
+        The rebuild is the entire cost of changing a skew and it is a full pass
+        over every timestamp in the set -- 2.46 s at 20 M rows (SPEC 14.1i,
+        and 94% of a warm reopen) -- so n offsets applied one at a time cost n
+        rebuilds and throw n-1 of them away. Nothing reads the table in
+        between, which is what makes the intermediate builds pure waste rather
+        than a sequence of states somebody might observe.
+
+        It matters because the dialog that sets these (FR-18) hands over every
+        row it holds, changed or not: a visit that moved eight files was eight
+        rebuilds of one table, on the UI thread, against NFR-11's 50 ms.
+
+        Unchanged entries are ignored, so a dialog may pass its whole set and
+        a rebuild happens only if something actually moved.
+        """
+        changed = False
+        for source, skew_us in skews.items():
+            want = int(skew_us)
+            if self.sources[source].skew_us != want:
+                self.sources[source].skew_us = want
+                changed = True
+        if changed:
+            self.build_checkpoints()
 
     # ------------------------------------------------------------------
     # NFR-6: seek by time, with no replay
@@ -613,25 +682,237 @@ class MergeIndex:
     # SPEC 6.3: building the checkpoints
     # ------------------------------------------------------------------
 
-    def build_checkpoints(self, window: int = WINDOW_ROWS) -> None:
-        """Rebuild from scratch: one pass over every timestamp."""
-        k = len(self.sources)
-        found = self._scan(0, np.zeros(k, dtype=np.int64), self._stride(), window)
-        rows, tss, curs, anchor_rows, anchor_tss = found
+    def build_checkpoints(self, window: int = BUILD_WINDOW_ROWS,
+                          workers: int | None = None) -> None:
+        """
+        Rebuild from scratch (SPEC 6.3), across threads where that pays.
 
-        self._cp_row = np.asarray(rows, dtype=np.int64)
-        self._cp_ts = np.asarray(tss, dtype=np.int64)
-        self._cp_cursors = (
-            np.vstack(curs) if curs else np.zeros((0, k), dtype=np.int64)
-        )
-        self._anchor_row = (np.concatenate(anchor_rows) if anchor_rows
-                            else np.zeros(0, dtype=np.int64))
-        self._anchor_ts = (np.concatenate(anchor_tss) if anchor_tss
-                           else np.zeros(0, dtype=np.int64))
+        ## Why this can be parallel at all
+
+        `time_to_row` gives an **exact** global row number for any time, with no
+        replay: it is a `searchsorted` per source and a sum. So if the span is
+        cut at times `t_0 < t_1 < ...`, window `j` holds exactly the entries
+        whose skewed timestamp falls in `[t_j, t_j+1)`, its first row is
+        `time_to_row(t_j)`, and the rows inside it are numbered from there with
+        nothing to reconcile afterwards. Each window is then an independent
+        `lexsort` of its own entries.
+
+        That also removes the `bound` dance `_scan` needs. The sequential build
+        reads a fixed number of rows per source and can only commit the prefix
+        no unread entry could overtake; here a boundary is a *time*, found with
+        `searchsorted(..., side="left")`, so it always lands at the start of a
+        run of equal timestamps and no entry outside the window can interleave
+        with one inside it. Exactness comes from where the cut is, not from
+        checking afterwards.
+
+        ## Threads, where SPEC 13 says `ProcessPoolExecutor`
+
+        A deliberate departure, measured rather than assumed. SPEC 5.3 reaches
+        for processes because indexing runs `re`, which holds the GIL; this
+        build is pure NumPy, and `np.lexsort` releases it -- measured at
+        **5.35x across 8 threads** on this machine. Threads also keep the
+        sources' memory-mapped arrays and their `Selection` objects shared
+        rather than pickled or re-opened, which is what makes a *filtered*
+        merge (SPEC 11.2) parallelise with no extra machinery: `Selection` sets
+        all its state in `__init__` and every method is a pure read, so
+        concurrent readers are safe.
+
+        ## What it does not fix
+
+        One window still holds all of its own entries while it sorts them, so a
+        merge whose timestamps are all equal cannot be cut at all: it collapses
+        to a single window and costs what the sequential build costs. That is
+        the same floor `_scan` has, which doubles `take` until it can commit,
+        and it is a property of the data rather than of the schedule.
+        """
+        k = len(self.sources)
+        stride = self._stride()
+        times, bases = self._build_windows(window)
+
+        if times.size == 0:
+            parts = []
+        elif times.size == 1:
+            parts = [self._window_scan(int(times[0]), None, 0, stride)]
+        else:
+            jobs = [
+                (int(times[j]),
+                 int(times[j + 1]) if j + 1 < times.size else None,
+                 int(bases[j]),
+                 stride)
+                for j in range(times.size)
+            ]
+            n = self._build_workers(len(jobs), workers)
+            if n <= 1:
+                parts = [self._window_scan(*job) for job in jobs]
+            else:
+                with ThreadPoolExecutor(max_workers=n) as pool:
+                    parts = list(pool.map(
+                        lambda job: self._window_scan(*job), jobs))
+
+        if parts:
+            self._cp_row = np.concatenate([p[0] for p in parts])
+            self._cp_ts = np.concatenate([p[1] for p in parts])
+            self._cp_cursors = np.vstack([p[2] for p in parts])
+            self._anchor_row = np.concatenate([p[3] for p in parts])
+            self._anchor_ts = np.concatenate([p[4] for p in parts])
+        else:
+            self._cp_row = np.zeros(0, dtype=np.int64)
+            self._cp_ts = np.zeros(0, dtype=np.int64)
+            self._cp_cursors = np.zeros((0, k), dtype=np.int64)
+            self._anchor_row = np.zeros(0, dtype=np.int64)
+            self._anchor_ts = np.zeros(0, dtype=np.int64)
+
         self._built = True
         self._cache.clear()
         self._seen = self._counts()
         self._record_stats()
+
+    @staticmethod
+    def _build_workers(jobs: int, workers: int | None) -> int:
+        """How many threads to give a build of `jobs` windows."""
+        if workers is not None:
+            return max(1, int(workers))
+        return max(1, min(BUILD_WORKERS_MAX, os.cpu_count() or 1, jobs))
+
+    def _build_windows(self, target: int) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Window start times, and the exact global row each one starts at.
+
+        The cut points are **timestamps taken from the sources themselves**,
+        not a uniform division of the span: a log is bursty, and dividing
+        wall-clock time evenly would hand one worker a quiet hour and another a
+        crash. Sampling positions instead makes each window hold about `target`
+        rows whatever shape the traffic has.
+
+        Candidates are sampled at four times the window count from **each**
+        source, so a file covering one hour of a day-long span still offers cut
+        points where its own rows are, and so sources sharing a span do not
+        simply duplicate each other's instants. They come from the *raw* array,
+        which over-samples a heavily filtered source -- that costs a little
+        balance and nothing in correctness, and keeps this to one public
+        `searchsorted` per source.
+
+        The exact start rows come from `searches`, which does every candidate in
+        one pass per source. That matters: the obvious implementation binary
+        searches *time* for each boundary, and at 64 probes a boundary it cost
+        more than a tenth of the whole parallel build.
+        """
+        total = self.total
+        if total == 0:
+            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+
+        lo, _hi = self.time_span()
+        target = max(1, int(target))
+        if total <= target:
+            return np.array([lo], dtype=np.int64), np.zeros(1, dtype=np.int64)
+
+        wanted = min(4 * -(-total // target), CUT_CANDIDATES_MAX)
+        cands = [np.array([lo], dtype=np.int64)]
+        for i in self.active:
+            src = self.sources[i]
+            raw = src.ts
+            if raw.size == 0:
+                continue
+            # `wanted` candidates from EVERY source, not a share proportional to
+            # its size. A cut is a time, and a time sampled from any source is a
+            # cut for the whole merge, so what sets the granularity is how
+            # finely each source is sampled on its own. Proportional shares look
+            # right and are not: with sources covering the same span -- eight
+            # nodes of one service, the commonest real shape -- their samples
+            # land at the same instants and collapse under `unique`, so 2.0 M
+            # rows asked for ten windows and got five, and the build stopped
+            # scaling past four threads with four of them idle.
+            picks = np.unique(np.linspace(
+                0, raw.size - 1, num=min(wanted, raw.size)).astype(np.int64))
+            cands.append(raw[picks] + src.skew_us)
+
+        cand = np.unique(np.concatenate(cands))
+        cand = cand[cand >= lo]
+        rows = np.zeros(cand.size, dtype=np.int64)
+        for i in self.active:
+            rows += self.sources[i].searches(cand)
+
+        # Greedy thinning: accept a cut once it is a window clear of the last
+        # one. Windows come out at or above `target` rows rather than exactly
+        # at it, so their count never exceeds total // target.
+        # The first window starts at row 0 by construction, not by arithmetic:
+        # `cand[0]` is the earliest timestamp any enabled source presents, so
+        # nothing precedes it and `rows[0]` is 0 anyway. Written as the constant
+        # because the failure if it ever were not would be silent -- the head of
+        # the merge would simply never be checkpointed, and the view would look
+        # like a log that starts late.
+        starts_t = [int(cand[0])]
+        starts_r = [0]
+        for j in range(1, cand.size):
+            if int(rows[j]) >= starts_r[-1] + target:
+                starts_t.append(int(cand[j]))
+                starts_r.append(int(rows[j]))
+        return (np.array(starts_t, dtype=np.int64),
+                np.array(starts_r, dtype=np.int64))
+
+    def _window_scan(self, t_lo: int, t_hi: int | None, base_row: int,
+                     stride: int):
+        """
+        One window's checkpoints and anchors: `[t_lo, t_hi)`, starting at
+        `base_row`.
+
+        Returns the same five pieces `_scan` collects, already as arrays. Runs
+        on a worker thread and touches nothing shared but the sources, which it
+        only reads.
+
+        The cursor column is the part worth reading twice. A checkpoint records
+        the next unconsumed **view** position per source, which here is the
+        window's own start position plus however many of that source's rows
+        precede the checkpoint inside the window -- so it is a `searchsorted`
+        of the checkpoint offsets into the positions where that source landed.
+        Done per source over every checkpoint at once: per checkpoint it was k
+        Python-level calls each, and at 49 checkpoints a window that overhead,
+        not the sort, was what held the speedup to 1.93x.
+        """
+        k = len(self.sources)
+        segs_ts, segs_s, segs_p = [], [], []
+        los = np.zeros(k, dtype=np.int64)
+        for i in self.active:
+            src = self.sources[i]
+            lo = src.search(t_lo)
+            hi = src.n if t_hi is None else src.search(t_hi)
+            los[i] = lo
+            if hi <= lo:
+                continue
+            pos, ts = src.window(lo, hi - lo)
+            if pos.size == 0:
+                continue
+            segs_ts.append(ts)
+            segs_p.append(pos)
+            segs_s.append(np.full(pos.size, i, dtype=np.int64))
+
+        if not segs_ts:
+            z = np.zeros(0, dtype=np.int64)
+            return (z, z.copy(), np.zeros((0, k), dtype=np.int64),
+                    z.copy(), z.copy())
+
+        ts_all = np.concatenate(segs_ts)
+        s_all = np.concatenate(segs_s)
+        p_all = np.concatenate(segs_p)
+        # FR-17, and the same key as `_window`: lexsort takes its PRIMARY key
+        # last. Getting this backwards sorts by entry index and looks almost
+        # right.
+        order = np.lexsort((p_all, s_all, ts_all))
+        ts_s = ts_all[order]
+        s_s = s_all[order]
+        n = int(ts_s.size)
+
+        C = self.checkpoint
+        idx = np.arange(int((-base_row) % C), n, C, dtype=np.int64)
+        cursors = np.empty((idx.size, k), dtype=np.int64)
+        for i in range(k):
+            cursors[:, i] = los[i] + np.searchsorted(
+                np.flatnonzero(s_s == i), idx)
+
+        anchors = np.arange(int((-base_row) % stride), n, stride,
+                            dtype=np.int64)
+        return (base_row + idx, ts_s[idx], cursors,
+                base_row + anchors, ts_s[anchors])
 
     # ------------------------------------------------------------------
     # SPEC 11.2: the same merge over a subset of the entries (FR-45, NFR-9)
@@ -855,7 +1136,7 @@ class MergeIndex:
         from the returned row being 0.
         """
         if not self._built:
-            self.build_checkpoints(window)
+            self.build_checkpoints()
             return 0
 
         now = self._counts()
@@ -864,7 +1145,7 @@ class MergeIndex:
         if np.any(now < self._seen):
             # Truncated or rotated: the entries behind the existing cursors are
             # not the ones they were recorded against.
-            self.build_checkpoints(window)
+            self.build_checkpoints()
             return 0
 
         earliest = self._earliest_appended(now)
@@ -876,7 +1157,7 @@ class MergeIndex:
         # Last checkpoint strictly before the earliest appended entry.
         c = int(np.searchsorted(self._cp_ts, earliest, side="left")) - 1
         if c < 0:
-            self.build_checkpoints(window)
+            self.build_checkpoints()
             return 0
 
         from_row = int(self._cp_row[c])

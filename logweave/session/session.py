@@ -25,12 +25,18 @@ Neither cache holds anything proportional to file size.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..index.cached import CacheOutcome, open_index
 from ..index.detect import Detection
 from ..index.fileindex import FileIndex
+from ..index.layouts import (
+    FLAG_MULTILINE,
+    FLAG_SEVERITY_MASK,
+    FLAG_TS_INFERRED,
+)
 from ..source import encoding
 from ..source.base import LogSource, SourceError, SourceMeta
 from . import palette
@@ -535,9 +541,22 @@ class Session:
 
     def set_skew(self, source: int, skew_us: int) -> None:
         """D2 / FR-18. Rebuilds checkpoints; does not re-index."""
-        self.sources[source].meta.skew_us = skew_us
+        self.set_skews({source: skew_us})
+
+    def set_skews(self, skews: Mapping[int, int]) -> None:
+        """
+        Every offset in one go, so the checkpoints are rebuilt once.
+
+        `set_skew` is the one-source case of this. Going through here rather
+        than looping over it matters twice over: each merge rebuilds its whole
+        checkpoint table per changed source (`MergeIndex.set_skews`), and there
+        can be two merges -- the unfiltered one and the filtered view over it --
+        so a loop costs sources x merges rebuilds where one call costs merges.
+        """
+        for source, skew_us in skews.items():
+            self.sources[source].meta.skew_us = int(skew_us)
         for merge in self._merges():
-            merge.set_skew(source, skew_us)
+            merge.set_skews(skews)
         if self._merge:
             self._text.clear()
 
@@ -572,16 +591,28 @@ class Session:
             si = int(got.source[i])
             ei = int(got.entry[i])
             ss = self.sources[si]
+            idx = ss.index
+            # One read of `flags`, masked as a scalar -- never `index.severity`,
+            # `index.is_multiline` or `index.ts_inferred`, which are properties
+            # that mask the WHOLE array and then take one element. They are the
+            # right shape for every other caller, because the histogram, the
+            # severity filter and the strips all want the column; on the paint
+            # path they made a 48-row repaint take 144 full passes over every
+            # entry in the source, so the cost of drawing one screen was
+            # proportional to how much log was open -- 497 ms for a viewport at
+            # 20 M rows against a 16 ms frame, 2,188x this. The two are the same
+            # number: `int((flags & 7)[i])` and `int(flags[i]) & 7`.
+            flags = int(idx.flags[ei])
             out.append(Row(
                 row=start + i,
                 source=si,
                 entry=ei,
                 ts=int(got.ts[i]),
-                line_no=int(ss.index.line_no[ei]),
-                severity=int(ss.index.severity[ei]),
+                line_no=int(idx.line_no[ei]),
+                severity=flags & FLAG_SEVERITY_MASK,
                 text=self._entry_text(si, ei),
-                multiline=bool(ss.index.is_multiline[ei]),
-                inferred=bool(ss.index.ts_inferred[ei]),
+                multiline=bool(flags & FLAG_MULTILINE),
+                inferred=bool(flags & FLAG_TS_INFERRED),
                 msg_from=ss.message_offset,
             ))
         return out

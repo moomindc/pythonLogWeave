@@ -242,7 +242,8 @@ def test_the_view_marks_the_hit_text_itself(window):
     found(window, "INFO")
     row = window._current_hit
     rows = window.session.rows(row, 1)
-    text = window.view._row_text(rows[0], trim=window.view.trims_timestamp())
+    text = window.view._row_lines(
+        rows[0], trim=window.view.trims_timestamp())[0]
     style = window.view.highlights.style_of(text)
     marked = window.view._with_find(style, text, row)
     assert any(sp.rule == "find" for sp in marked.spans)

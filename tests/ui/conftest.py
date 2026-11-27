@@ -24,7 +24,7 @@ import pytest
 pytest.importorskip("PySide6", reason="GUI layer; the engine job installs no Qt")
 
 from PySide6.QtCore import QEvent, QSettings  # noqa: E402
-from PySide6.QtGui import QColor  # noqa: E402
+from PySide6.QtGui import QColor, QGuiApplication  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QColorDialog,
@@ -68,6 +68,79 @@ def drain_deferred_deletes():
     if app is not None:
         app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()
+
+
+class FakeClipboard:
+    """
+    The clipboard, without Windows in the way.
+
+    Everything this application puts on the clipboard goes through one line --
+    `QGuiApplication.clipboard().setText(text)` in `mergedview.copy_as` -- so
+    standing in for that object tests the whole copy path: the selection, the
+    `RowFormatter`, the preset, the columns, and what lands. What it does
+    *not* test is Qt's own clipboard plumbing, which is Qt's to test and was
+    the only flaky part.
+
+    **Three real mechanisms made the system clipboard untestable here**, and
+    they are worth recording because each one looked like the last:
+
+    1. A write takes ownership, and a *second* write re-takes it -- which posts
+       the previous owner, this same process, a `WM_DESTROYCLIPBOARD` that Qt
+       answers by releasing what it holds. Posted, not delivered inline, so it
+       fires at whatever the next turn of the loop finds.
+    2. Destroying a window that owns the clipboard empties it the same way, and
+       `deleteLater` only *posts* the destruction -- so a window one test
+       dropped is destroyed in the middle of a later one.
+    3. Qt publishes the Windows clipboard by **delayed rendering**: it
+       advertises the formats and renders the bytes on demand, so a read can
+       arrive while ownership is still settling.
+
+    Three fixes were tried against those and all three failed. Pumping before
+    the write (correct, but not sufficient); pumping harder (hopeless -- once
+    the destroy message has fired the data is *gone*, and no amount of pumping
+    brings back what was released); and retrying the copy behind a real 30 ms
+    event loop, which was actively worse, because turning a real loop delivers
+    the posted window destructions of mechanism 2 and so empties the clipboard
+    it was trying to fill. That last one passed alone and failed four tests in
+    the full suite, which is mechanism 2 exactly: alone there are no pending
+    windows to destroy.
+
+    So the lesson is the shape of the thing, not the tuning: **a system-wide,
+    ownership-based, asynchronously-rendered resource cannot be made
+    deterministic from inside the test.** Replace it.
+    """
+
+    def __init__(self) -> None:
+        self._text: dict[object, str] = {}
+
+    def setText(self, text, mode=None) -> None:         # noqa: N802
+        self._text[mode] = str(text)
+
+    def text(self, mode=None) -> str:
+        return self._text.get(mode, "")
+
+    def clear(self, mode=None) -> None:
+        self._text.pop(mode, None)
+
+
+@pytest.fixture(autouse=True)
+def clipboard(monkeypatch):
+    """
+    Give every test its own clipboard, and the suite back its determinism.
+
+    Patched on `QGuiApplication`, which `QApplication` inherits from, so a test
+    reading `QApplication.clipboard()` and production writing
+    `QGuiApplication.clipboard()` see the same object. Autouse and per test, so
+    nothing can be inherited from whatever ran before -- which was the whole
+    difficulty.
+
+    It also halves the UI suite: the retry-behind-a-real-loop attempt it
+    replaces cost 30 ms a copy and took the full run from 93 s to 208 s.
+    """
+    fake = FakeClipboard()
+    monkeypatch.setattr(QGuiApplication, "clipboard",
+                        staticmethod(lambda *a, **k: fake))
+    yield fake
 
 
 @dataclass

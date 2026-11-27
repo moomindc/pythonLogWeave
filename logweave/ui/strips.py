@@ -35,12 +35,33 @@ from ..session import Session
 from ..session.overview import (
     Strip,
     StripTheme,
+    TextMap,
     mark_gutter,
     render_density_rgba,
     render_mark_gutter,
     render_rgba,
+    render_textmap_rgba,
 )
 from . import theme
+
+FIT = 0
+"""
+The zoom at which the minimap compresses the whole merge into its height.
+
+Zero because it is the degenerate case of "pixels per line" -- there are not
+enough pixels for a line -- and because it reads correctly in the setting the
+choice is stored in. It is `Overview.minimap`, which was the only minimap
+before M8a and is kept for a merge small enough to fit and for a reader who
+wants the whole stream at a glance.
+"""
+
+ZOOM_MAX = 8
+"""
+Most pixels a display line may be given.
+
+Past eight the minimap shows fewer lines than the view does at a readable font
+size, and a map of less than what you are already looking at is not a map.
+"""
 
 DRAG_PIXELS = 4
 """
@@ -269,7 +290,10 @@ class OverviewStrip(QWidget):
         bands = max(1, w - 1)      # one column reserved for the separator rule
         if self.session.overview.available:
             strip = self.strip(h)
-            self._blit(painter, strip, bands, h)
+            # `strip.height`, not the widget's: a text map at the end of a
+            # short log is shorter than the strip, and comparing the buffer
+            # against the widget would make every frame a rebuild.
+            self._blit(painter, strip, bands, strip.height)
             self._paint_overlay(painter, strip)
 
         painter.setPen(self._separator)
@@ -365,12 +389,15 @@ class OverviewStrip(QWidget):
 
 class MinimapStrip(OverviewStrip):
     """
-    The row-proportional minimap -- SPEC 8.3, FR-32.
+    The minimap -- SPEC 8.3, FR-32. A map of the text at a fixed zoom (M8a).
 
-    A scrollbar you can read: pixel `p` covers an equal share of the merged
-    rows, so dragging it moves linearly through the stream and the viewport box
-    is drawn where the view actually is. This is the strip that drives
-    scrolling; the timeline deliberately does not.
+    Four pixels a display line by default, so the strip shows a few hundred
+    lines around where the reader is and scrolls with them: a stack trace is a
+    block of long lines, a JSON dump is a wall, an access log is a comb. See
+    `overview.TextMap` for why that replaced compressing the whole merge into
+    the strip's height, and `FIT` for the zoom that still does.
+
+    This is the strip that drives scrolling; the timeline deliberately does not.
     """
 
     rowSought = Signal("qlonglong")
@@ -380,17 +407,62 @@ class MinimapStrip(OverviewStrip):
     call a margin for a number this class does arithmetic on.
     """
 
-    def strip(self, height: int) -> Strip:
-        return self.session.overview.minimap(height)
+    def __init__(self, session: Session, parent: QWidget | None = None):
+        super().__init__(session, parent)
+        self._px_per_line = theme.MINIMAP_PX_PER_LINE
 
-    def _render_pixels(self, strip: Strip, width: int) -> np.ndarray:
-        """
-        A full-width colour map of what kind of entries are where.
+    # ------------------------------------------------------------------
+    # zoom (FR-32)
+    # ------------------------------------------------------------------
 
-        `fill=True`, because this strip's axis is rows: every pixel covers the
-        same number of them, so bar length carries no information and scaling
-        by it produces nothing but a ragged right edge.
+    @property
+    def px_per_line(self) -> int:
+        """Pixel rows per display line, or `FIT` for the compressed strip."""
+        return self._px_per_line
+
+    def set_px_per_line(self, px: int) -> None:
+        px = FIT if int(px) <= FIT else max(1, min(int(px), ZOOM_MAX))
+        if px == self._px_per_line:
+            return
+        self._px_per_line = px
+        self.refresh()
+
+    @property
+    def fitted(self) -> bool:
+        """Whether this is the whole-stream strip rather than a text map."""
+        return self._px_per_line == FIT
+
+    # ------------------------------------------------------------------
+
+    def strip(self, height: int):
         """
+        The aggregation to draw: a `TextMap` at any real zoom, and the
+        row-proportional `Strip` at `FIT`.
+
+        Both are memoised by the overview and both carry `height` and `times`,
+        which is all the shared machinery in `OverviewStrip` reads -- so the
+        gutter, the find line and the "have I already drawn this" identity test
+        work on either without asking which it is.
+
+        Note what this means for a scroll: on a text map the viewport decides
+        *what the strip shows*, not just where the box goes, so unlike the
+        fitted strip a scroll really does re-aggregate. The memo key carries
+        the viewport, so a repaint that moved nothing is still a blit, and a
+        repaint that moved is one `session.rows` call per 64 entries over a few
+        hundred entries, nearly all of them already decoded.
+        """
+        if self.fitted:
+            return self.session.overview.minimap(height)
+        return self.session.overview.textmap(
+            height, top_row=self._top_row, page_rows=self._page_rows,
+            px_per_line=self._px_per_line)
+
+    def _render_pixels(self, strip, width: int) -> np.ndarray:
+        if isinstance(strip, TextMap):
+            return render_textmap_rgba(strip, width, theme=self._theme)
+        # `fill=True`, because the fitted strip's axis is rows: every pixel
+        # covers the same number of them, so bar length carries no information
+        # and scaling by it produces nothing but a ragged right edge.
         return render_rgba(strip, width, theme=self._theme, fill=True)
 
     def _seek_to(self, pixel: int) -> None:
@@ -400,35 +472,73 @@ class MinimapStrip(OverviewStrip):
 
         Clicking a mark in an overview means "take me there", and there is more
         of "there" above the mark than a top-aligned seek would show. Mapped
-        through the strip's own row edges, so the row a click lands on is the
-        row that pixel was drawn from.
+        through whichever map is drawn, so the row a click lands on is the row
+        that pixel was drawn from.
         """
         h = self.height()
         if h <= 0 or not self.session.total_rows:
             return
-        row = self.session.overview.row_at_pixel(pixel, h)
+        if self.fitted:
+            row = self.session.overview.row_at_pixel(pixel, h)
+        else:
+            row = self.strip(h).row_at_pixel(pixel)
         self.rowSought.emit(max(0, row - self._page_rows // 2))
 
-    def _paint_overlay(self, painter: QPainter, strip: Strip) -> None:
+    def _paint_overlay(self, painter: QPainter, strip) -> None:
         """
         The viewport box (FR-32).
 
-        Given a minimum height of two pixels: on a billion-row merge a
-        sixty-row screenful is a ten-thousandth of a pixel, and a box that
-        rounds away is a box that tells the reader nothing about where they are.
+        Given a minimum height of two pixels: on the fitted strip a sixty-row
+        screenful of a billion-row merge is a ten-thousandth of a pixel, and a
+        box that rounds away is a box that tells the reader nothing about where
+        they are. On a text map the box is exact -- it is the lines the view is
+        showing, at the same zoom -- and usually most of the strip's height,
+        which is the honest picture of how much context a minimap at a readable
+        zoom actually adds.
         """
         total = self.session.total_rows
         if not total:
             return
-        ov = self.session.overview
-        h = strip.height
-        top = ov.pixel_of_row(self._top_row, h)
-        bottom = ov.pixel_of_row(self._top_row + self._page_rows, h)
+        if isinstance(strip, TextMap):
+            top = strip.pixel_of_row(self._top_row)
+            bottom = strip.pixel_of_row(
+                self._top_row + self._page_rows - 1, after=True)
+        else:
+            ov = self.session.overview
+            h = strip.height
+            top = ov.pixel_of_row(self._top_row, h)
+            bottom = ov.pixel_of_row(self._top_row + self._page_rows, h)
         box = QRect(0, top, max(1, self.width() - 1), max(2, bottom - top))
         painter.fillRect(box, self._fill)
         painter.setPen(self._box)
         painter.drawRect(box.adjusted(0, 0, -1, -1))
         self._paint_find_current(painter, strip)
+
+    def _tooltip(self, pixel: int) -> str:
+        """
+        What is under the cursor on a text map: the row, its time and its
+        class.
+
+        The inherited tooltip reports the severity *counts* in the pixel, which
+        is the right answer for an aggregation and a strange one here -- every
+        pixel of a text map holds exactly one line of exactly one entry, so
+        "1 entries: info 1" would be a long way of saying nothing.
+        """
+        if self.fitted:
+            return super()._tooltip(pixel)
+        h = self.height()
+        if h <= 0 or not self.session.overview.available:
+            return ""
+        tmap = self.strip(h)
+        if not tmap.lines:
+            return ""
+        line = tmap.line_at_pixel(pixel)
+        when = format_wall_us(int(tmap.times[min(pixel, tmap.height - 1)]),
+                              micros=False)
+        level = Severity(int(tmap.severity[line])).name.lower()
+        more = " (continuation)" if bool(tmap.cont[line]) else ""
+        return (f"{when}\nrow {int(tmap.rows[line]) + 1:,}{more}\n"
+                f"{level}, {int(tmap.length[line]):,} characters")
 
 
 class TimelineStrip(OverviewStrip):
@@ -476,10 +586,13 @@ class TimelineStrip(OverviewStrip):
 
     def _render_pixels(self, strip: Strip, width: int) -> np.ndarray:
         """
-        A monochrome bar chart of how many entries fall in each slice of time.
+        A bar chart of how many entries fall in each slice of time, coloured by
+        what is in them (M8a).
 
-        Left-justified and one colour. The bar is the only variable, and its
-        length is the row's entry count against the busiest row's.
+        Left-justified. The length is the slice's entry count against the
+        busiest slice's, and the colour along it is the severity mix -- see
+        `render_density_rgba`, which has the argument for why this strip was
+        monochrome until the minimap stopped being a severity ramp.
         """
         return render_density_rgba(strip, width, theme=self._theme)
 
