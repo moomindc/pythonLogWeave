@@ -319,7 +319,7 @@ like logs, one level deep.
 | Scrollbar at the bottom | Scrolls the message only; the line number, timestamp, alias and lanes stay put |
 | View ▸ Source Alias Column | The short name of each row's file, as words rather than a colour |
 | View ▸ Line Number Column | Each entry's line number *within its own file*, in a gutter on the left |
-| View ▸ Lane Width | 4–12px per lane |
+| View ▸ Lane Width | 1–12px per lane, 4 by default. One pixel keeps the cue and gives the room back to the message |
 | Right edge | Two overview strips: the minimap, then the timeline. Click or drag either to go there — see below |
 | Ctrl+, | Settings: text size, columns, strips, and your own highlight rules — see below |
 | View ▸ Highlighting | Which rule sets are in force, plus **Edit Rules** — see below |

@@ -29,14 +29,22 @@ The user's own size is remembered in `ui.settings`; this stays the fallback and
 what "reset" returns to.
 """
 
-LANE_WIDTH_DEFAULT = 7
-LANE_WIDTH_MIN = 4
+LANE_WIDTH_DEFAULT = 4
+LANE_WIDTH_MIN = 1
 LANE_WIDTH_MAX = 12
 """
-Source-lane width in pixels, FR-28's configurable 4-12.
+Source-lane width in pixels, FR-28's configurable range.
 
-Four is the narrowest that still reads as a colour rather than a line; twelve is
-where twenty sources start taking more width than the message can spare.
+Four is the narrowest that still reads as a *colour* rather than a line, which
+is why it is what the application ships with; twelve is where twenty sources
+start taking more width than the message can spare.
+
+One, not four, is the floor. Four was chosen as the narrowest *legible* lane
+and then used as the narrowest *allowed* one, which is a different question: a
+reader who has twelve files open and wants the gutter out of the way is not
+asking to read the colours, they are asking for the message column back. The
+cost of being wrong at 1px is a lane they have to squint at, and the alias
+column (FR-29) already answers "which file" in text.
 """
 
 LANE_COMPRESS_ABOVE = 20
@@ -45,10 +53,27 @@ LANE_WIDTH_COMPRESSED = 2
 Beyond this many sources the lanes compress and the alias column becomes the
 primary cue (SPEC 9.2). Twenty lanes at full width is already 160 pixels; at
 forty the gutter would be wider than most of the messages.
+
+A ceiling on the pitch rather than the pitch itself: now that a reader can ask
+for a 1px lane, compressing to two would *widen* the gutter they just narrowed,
+on the one view -- forty files -- where they are least likely to want that.
 """
 
 ROW_PADDING = 2
 """Pixels added to the font height for the row pitch. Legibility against density."""
+
+MENU_SHORTCUT_GAP = 24
+"""
+Pixels added to every popup menu's width, so a label clears its shortcut.
+
+Qt sizes a popup as "widest label plus widest shortcut" with nothing in
+between, and the native Windows style adds no trailing margin of its own, so
+`Save Profile As...` and `Ctrl+Shift+S` came out touching and `About LogWeave`
+lost its last letter off the right edge. Twenty-four is the gap a Windows menu
+has between the two columns; the shortcut column is right-aligned, so every
+pixel added here lands between the label and the shortcut rather than beyond
+it.
+"""
 
 MINIMAP_PX_PER_LINE = 4
 """
@@ -260,3 +285,34 @@ QToolButton:checked { background: $sel; border-radius: 3px; }
     handle=HANDLE,
     handle_hover=HANDLE_HOVER,
 )
+
+
+def widen_menu(menu) -> None:
+    """
+    Give a popup the room its own style forgot to ask for.
+
+    Qt lays a menu out in two right-aligned columns -- widest label, widest
+    shortcut -- and asks the style how wide the result should be; the native
+    Windows style answers with the sum of the two, no gap between them and no
+    margin past the end of a label. That is how `Save Profile
+    As...Ctrl+Shift+S` and a clipped `About LogWeave` got on screen.
+
+    A minimum width is the whole fix. `QMenu` sizes itself to `sizeHint` when
+    it pops up and `resize` clamps that to the minimum, and the space lands
+    between the two columns because the shortcut column hangs off the right
+    edge.
+
+    A minimum width rather than QSS padding on `QMenu::item`, because the
+    moment a stylesheet gives that sub-control a box, the check marks and the
+    submenu arrows are drawn by the stylesheet engine instead of by the
+    platform style -- and the ticks in the View menu go with them.
+
+    Clearing the minimum before reading the hint is what makes this safe to
+    call again on a menu that has been refilled: the hint is otherwise the
+    padded width, and each call would add another gap.
+
+    Untyped on purpose, so this module stays importable without Qt -- a
+    `QMenu` is anything that can be measured and given a minimum.
+    """
+    menu.setMinimumWidth(0)
+    menu.setMinimumWidth(menu.sizeHint().width() + MENU_SHORTCUT_GAP)

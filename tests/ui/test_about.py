@@ -75,6 +75,25 @@ def test_the_qt_tab_says_how_qt_is_used(about):
         assert word in text
 
 
+def test_the_qt_tab_carries_what_qt_s_own_about_box_said(about):
+    """
+    `QApplication.aboutQt` is not offered any more, so this tab has to answer
+    what it answered.
+
+    Four things, and a reader who cannot get all four is worse off than before
+    the two Help entries were merged: which Qt is loaded -- the version someone
+    relinking has to match -- that Qt is a third party's work and not part of
+    LogWeave, that it is available commercially as well as openly, and where
+    The Qt Company's own account of that is.
+    """
+    text = tab_text(about, "Qt")
+    _, qt = aboutdialog.qt_versions()
+    assert qt and qt in text
+    assert "third-party library" in text
+    assert "commercial licence" in text
+    assert "qt.io/licensing" in text
+
+
 def test_the_third_party_tab_lists_every_shipped_dependency(about):
     text = tab_text(about, "third-party")
     for pkg in licensing.resolve():
@@ -97,13 +116,21 @@ def test_a_build_without_the_licence_files_says_so_instead_of_looking_fine(
         monkeypatch, app):
     """
     The failure this guards is silent: a build that forgot `--add-data` shows
-    an About box with an empty Qt tab, which reads as "there is nothing to
+    an About box with no licence in it, which reads as "there is nothing to
     say" rather than "this build is not compliant".
+
+    It guards the *manifest* path too, now that the manifest is what the tab
+    is built from. `licensing.manifest` drops a licence text it cannot find
+    without a word -- the file it writes is the one that ships, and a line
+    saying a text is missing would be noise in a correct build -- so the
+    dialog is where the absence has to be noticed.
     """
     monkeypatch.setattr(licensing, "bundled", lambda name: "")
-    text = aboutdialog.qt_text()
+    text = aboutdialog.licences_text()
     assert "not present in this build" in text
     assert "16.1" in text
+    for name in ("LGPL-3.0.txt", "GPL-3.0.txt"):
+        assert name in text, f"{name} goes missing without saying so"
 
 
 # ---------------------------------------------------------------------------
@@ -218,3 +245,42 @@ def test_a_shipped_manifest_is_shown_as_it_was_built(monkeypatch):
     text = aboutdialog.third_party_text()
     assert text == "MANIFEST AS BUILT\n"
     assert "not a shipped manifest" not in text
+
+
+def test_the_licences_are_one_tab_and_the_texts_appear_once(about):
+    """
+    The Qt tab used to append the LGPL and the GPL that the manifest already
+    ends with: about 1,700 duplicated lines, and two copies of a licence with
+    nothing to say which one governed.
+
+    Counted rather than eyeballed, because the duplication was invisible --
+    both tabs looked right on their own, and the dialog only looked long.
+    """
+    labels = [about.tabs.tabText(i).replace("&", "")
+              for i in range(about.tabs.count())]
+    assert len(labels) == 3, labels
+    licence_tabs = [x for x in labels if "licence" in x.lower()]
+    assert len(licence_tabs) == 1, labels
+
+    text = tab_text(about, "licences")
+    manifest = aboutdialog.third_party_text()
+    for headline in ("GNU LESSER GENERAL PUBLIC LICENSE",
+                     "GNU GENERAL PUBLIC LICENSE"):
+        # Equal, not one: a dependency may carry its own copy of the GPL --
+        # one does, through the GCC runtime exception -- and that copy is the
+        # manifest's business. What is pinned is that the dialog adds none.
+        assert text.count(headline) == manifest.count(headline), headline
+        assert text.count(headline) >= 1, f"{headline} is not in About at all"
+
+
+def test_the_licence_tab_leads_with_qt_and_then_lists_the_rest(about):
+    """
+    Order is the argument for merging them: Qt is the only dependency whose
+    terms constrain how LogWeave may be *packaged*, so it is what a reader
+    checking compliance came for, and the manifest is the long tail behind it.
+    """
+    text = tab_text(about, "licences")
+    qt_at = text.index("This program uses Qt version")
+    deps_at = text.index("Resolved dependency set")
+    lgpl_at = text.index("GNU LESSER GENERAL PUBLIC LICENSE")
+    assert qt_at < deps_at < lgpl_at

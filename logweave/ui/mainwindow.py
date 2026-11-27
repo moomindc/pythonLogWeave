@@ -15,7 +15,6 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
-    QApplication,
     QDialog,
     QDockWidget,
     QFileDialog,
@@ -1428,10 +1427,38 @@ class MainWindow(QMainWindow):
         self._build_lane_menu(view_menu)
         self._build_highlight_menu(view_menu)
         self._build_help_menu()
+        self._widen_menus()
+
+    def _widen_menus(self) -> None:
+        """
+        Put every popup on the bar through `theme.widen_menu`, submenus too.
+
+        Also connected to `aboutToShow` rather than only run here, because
+        Recent Logs, Recent Profiles and Saved Filters are refilled while the
+        window is open and a path is longer than anything this pass can see.
+        `widen_menu` measures the menu's own content each time, so showing one
+        twice does not widen it twice.
+
+        Walked through the actions rather than through `findChildren`, because
+        a submenu built as a `QMenu` of its own -- Minimap Zoom -- is a child of
+        the window and not of the bar it ends up on. The actions are the menu
+        tree; the object tree only happens to agree most of the time.
+        """
+        pending = [act.menu() for act in self.menuBar().actions()]
+        seen: set[int] = set()
+        while pending:
+            menu = pending.pop()
+            if menu is None or id(menu) in seen:
+                continue
+            seen.add(id(menu))
+            menu.aboutToShow.connect(
+                lambda menu=menu: theme.widen_menu(menu))
+            theme.widen_menu(menu)
+            pending.extend(act.menu() for act in menu.actions())
 
     def _build_help_menu(self) -> None:
         """
-        Help > About (SPEC 16.1).
+        Help > About (SPEC 16.1). One entry, not two.
 
         It is here for a licence obligation rather than for discoverability:
         16.1 requires Qt's LGPL text to be reachable *in About*, so About has
@@ -1439,23 +1466,25 @@ class MainWindow(QMainWindow):
         it, and `MenuRole.AboutRole` so a Mac build -- unsupported, but the
         engine and UI do run there -- moves it into the application menu
         instead of leaving a stray Help with one item in it.
+
+        **`QApplication.aboutQt` used to sit beside it and no longer does.**
+        Nothing requires it: 16.1 asks for Qt's terms *in About*, and the
+        Licences tab carries the statement of how Qt is used, the running Qt
+        version, Qt's own licensing options and both texts in full -- which is
+        more than Qt's box says, not less. What two entries bought was a reader
+        who had to guess which of them answered "what is this built on"; both
+        answered it, and only one of them also answered "what did I agree to".
         """
         menu = self.menuBar().addMenu("&Help")
 
         about_act = QAction("&About LogWeave", self)
         about_act.setMenuRole(QAction.MenuRole.AboutRole)
         about_act.setStatusTip(
-            "Version, credits, and the licences LogWeave ships under")
+            "Version, credits, third-party licences, and Qt's LGPL terms")
         about_act.triggered.connect(self.show_about)
         menu.addAction(about_act)
 
-        qt_act = QAction("About &Qt", self)
-        qt_act.setMenuRole(QAction.MenuRole.AboutQtRole)
-        qt_act.setStatusTip("Qt's own version and licence dialog")
-        qt_act.triggered.connect(QApplication.aboutQt)
-        menu.addAction(qt_act)
-
-        self.about_act, self.about_qt_act = about_act, qt_act
+        self.about_act = about_act
         self.help_menu = menu
 
     def show_about(self) -> None:
@@ -1721,12 +1750,15 @@ class MainWindow(QMainWindow):
 
     def _build_lane_menu(self, view_menu) -> None:
         """
-        FR-28: the lanes are configurable between 4 and 12 pixels.
+        FR-28: the lanes are configurable between 1 and 12 pixels.
 
         Every width in the range, not every other one. Stepping by two left the
-        shipped default of seven unreachable from the menu and nothing ticked,
-        so the menu disagreed with the view the moment the window opened -- and
-        a width restored from the store had the same problem.
+        shipped default unreachable from the menu and nothing ticked, so the
+        menu disagreed with the view the moment the window opened -- and a
+        width restored from the store had the same problem. The range is read
+        from `theme` rather than written out here for the same reason: the
+        floor moved from four to one, and a menu that had been given its own
+        copy of it would have gone on offering four.
         """
         menu = view_menu.addMenu("Lane &Width")
         self.lane_acts = []
@@ -2731,6 +2763,10 @@ class MainWindow(QMainWindow):
                 lambda _c=False, p=pos: self._apply_offsets({p: 0}))
             menu.addAction(clear)
 
+        # Built fresh for each right-click and never on the bar, so it misses
+        # the pass in `_widen_menus` -- and an alias is the longest label in
+        # this window, which makes it the one that clips.
+        theme.widen_menu(menu)
         return menu
 
     # ------------------------------------------------------------------

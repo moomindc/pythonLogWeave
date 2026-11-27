@@ -151,7 +151,7 @@ def minimap_zoom() -> int:
 
 
 def lane_width() -> int:
-    """FR-28: the source lanes are configurable between 4 and 12 pixels."""
+    """FR-28: the source lanes are configurable between 1 and 12 pixels."""
     return read_int(LANE_WIDTH, theme.LANE_WIDTH_DEFAULT,
                     low=theme.LANE_WIDTH_MIN, high=theme.LANE_WIDTH_MAX)
 

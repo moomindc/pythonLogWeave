@@ -15,9 +15,14 @@ import pytest
 pytest.importorskip("PySide6", reason="GUI layer; the engine job installs no Qt")
 
 from PySide6.QtCore import QMimeData, QPoint, Qt, QUrl  # noqa: E402
-from PySide6.QtGui import QDragEnterEvent, QDropEvent  # noqa: E402
+from PySide6.QtGui import (  # noqa: E402
+    QDragEnterEvent,
+    QDropEvent,
+    QKeySequence,
+)
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from logweave.ui import theme  # noqa: E402
 from logweave.ui.mainwindow import MainWindow  # noqa: E402
 
 
@@ -296,3 +301,85 @@ def test_the_m7_keys_are_bound_where_the_readme_says(window):
     for key, act in expected.items():
         assert key in [s.toString() for s in act.shortcuts()], \
             f"{act.text()} does not answer {key}"
+
+
+def menus_of(window) -> list:
+    """Every popup on the bar, submenus included, in no particular order."""
+    found, pending = [], [act.menu() for act in window.menuBar().actions()]
+    while pending:
+        menu = pending.pop()
+        if menu is None or any(menu is seen for seen in found):
+            continue
+        found.append(menu)
+        pending.extend(act.menu() for act in menu.actions())
+    return found
+
+
+def test_no_menu_label_runs_into_its_shortcut(window):
+    """
+    A popup has to be wider than its widest label plus its widest shortcut.
+
+    Qt lays a menu out in two right-aligned columns and asks the style how wide
+    the whole thing should be; the native Windows style answers with the sum of
+    the two and no gap, so `Save Profile As...` ended up touching
+    `Ctrl+Shift+S` and `About LogWeave` -- a menu with no shortcut column at
+    all -- lost its last letter off the right-hand edge.
+
+    Swept over every menu rather than asserted on the four that were wrong,
+    because the defect belongs to the measurement and not to any one label: a
+    renamed action or a Qt that reports a different `sizeHint` puts it straight
+    back. The bound is deliberately loose -- the real item rect also carries
+    the check-mark indent and the frame -- so what is being pinned is that the
+    gap exists, not what the style does with the rest.
+    """
+    for menu in menus_of(window):
+        fm = menu.fontMetrics()
+        widest = 0
+        for act in menu.actions():
+            if act.isSeparator():
+                continue
+            label = fm.horizontalAdvance(act.text().replace("&", ""))
+            shortcut = fm.horizontalAdvance(
+                act.shortcut().toString(QKeySequence.NativeText))
+            widest = max(widest, label + shortcut)
+        if not widest:
+            continue
+        # What the menu will actually be: `popup` resizes to the hint, and
+        # `QWidget::resize` clamps that to the minimum.
+        shown = max(menu.minimumWidth(), menu.sizeHint().width())
+        assert shown >= widest + theme.MENU_SHORTCUT_GAP, \
+            f"{menu.title()!r} is too narrow for its own items"
+
+
+def test_reopening_a_menu_does_not_keep_widening_it(window):
+    """
+    The gap is added to the measurement, not to the last width.
+
+    `aboutToShow` re-measures, so that Recent Logs is wide enough for a path it
+    was given after the window was built -- which means the measurement has to
+    start from the menu's own content every time. Reading `sizeHint` with the
+    previous minimum still in force would compound: three openings, three gaps,
+    and a File menu halfway across the screen.
+    """
+    menu = window.menuBar().actions()[0].menu()
+    menu.aboutToShow.emit()
+    first = menu.minimumWidth()
+    for _ in range(3):
+        menu.aboutToShow.emit()
+    assert menu.minimumWidth() == first
+
+
+def test_help_offers_one_about_and_it_is_logweave_s(window):
+    """
+    `QApplication.aboutQt` was a second Help entry answering the first one's
+    question, and SPEC 16.1 never asked for it -- it asks for Qt's terms *in
+    About*, which the Licences tab carries along with how Qt is used here and
+    which Qt is loaded.
+
+    Asserted on the menu rather than left to a reviewer's eye, because the way
+    this regresses is somebody restoring the Qt entry for symmetry and the
+    dialog quietly becoming the second-best place to read the licence.
+    """
+    labels = [a.text() for a in window.help_menu.actions() if not a.isSeparator()]
+    assert labels == ["&About LogWeave"]
+    assert not hasattr(window, "about_qt_act")

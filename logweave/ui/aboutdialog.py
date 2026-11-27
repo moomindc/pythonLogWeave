@@ -9,11 +9,22 @@ plus the GPL it incorporates run to 840 lines. So the licences get a monospaced
 read-only view with a scrollbar, and the part a person actually opened About
 for -- what version is this, and what is it -- stays a short page in front.
 
-Four tabs, in the order someone needs them: **About** (version, what it is,
+Three tabs, in the order someone needs them: **About** (version, what it is,
 the build it came from), **Credits** (logmerger, whose timestamp catalogue
 SPEC 4.1 adopts, and whose MIT licence makes that attribution a condition
-rather than a courtesy), **Third-party** (the generated manifest), and
-**Qt / LGPL** (the statement of how Qt is used, then both texts in full).
+rather than a courtesy), and **Licences** (which Qt is loaded and under what
+terms, the generated third-party manifest, and the full licence texts).
+
+## Why one licence tab and one About entry
+
+Both were duplicates by the time they were looked at. `QApplication.aboutQt`
+was a second Help entry answering the first one's question, and a separate
+Qt tab appended the LGPL and the GPL that the manifest already ends with --
+about 1,700 lines of licence printed twice, with nothing to say which copy
+was the one that counted. So: one About, one licence page, and the facts Qt's
+own box carried restated at the top of it (`qt_about_text`). Nothing in 16.1
+asks for Qt's box or for a tab of its own; it asks for Qt's terms *in About*,
+and they are here, once.
 
 ## Where the text comes from
 
@@ -119,15 +130,128 @@ def third_party_text() -> str:
         return note + f"The manifest could not be generated: {exc!r}\n"
 
 
-def qt_text() -> str:
-    """The Qt statement, then the LGPL and the GPL it incorporates."""
-    parts = [licensing.QT_LICENCE_NOTE, ""]
-    for name in ("LGPL-3.0.txt", "GPL-3.0.txt"):
-        body = licensing.bundled(name)
-        parts += ["=" * 78, name, "=" * 78, ""]
-        parts.append(body.strip() if body else
-                     f"{name} is not present in this build. It should be -- "
-                     "see SPEC 16.1.")
+def qt_versions() -> tuple[str, str]:
+    """
+    The PySide6 and Qt this process is actually running on, or `("", "")`.
+
+    Read from the running modules rather than from metadata, because the number
+    that matters to someone exercising their LGPL right to relink is the one
+    loaded here, not the one a wheel declared. Guarded: a dialog that cannot
+    say which Qt it is on is still worth opening.
+    """
+    try:
+        from PySide6 import __version__ as pyside_version
+        from PySide6.QtCore import qVersion
+        return pyside_version, qVersion()
+    except Exception:                                    # pragma: no cover
+        return "", ""
+
+
+def qt_version_line() -> str:
+    """Both versions on one line, for the version block."""
+    pyside, qt = qt_versions()
+    if not pyside:                                       # pragma: no cover
+        return "PySide6 (version unavailable)"
+    return f"PySide6 {pyside} / Qt {qt}"
+
+
+def qt_about_text() -> str:
+    """
+    What Qt's own About Qt box said, in the tab that replaced it.
+
+    `QApplication.aboutQt` was a second Help entry answering the same question
+    as the first. Removing it is only safe if nothing it stated is lost, so its
+    substance is restated here: which Qt is loaded, that Qt is a third-party
+    toolkit under its own terms rather than part of LogWeave, which licence of
+    Qt's this build takes, and where Qt's own account of that is.
+
+    Written here rather than quoted from Qt, because a quotation of a
+    translated string this code cannot read is a copy that goes stale silently.
+    The facts are checkable against the two licence texts printed underneath.
+    """
+    pyside, qt = qt_versions()
+    running = (f"This program uses Qt version {qt}, through PySide6 "
+               f"(Qt for Python) {pyside}.\n"
+               if pyside else
+               "This program uses Qt, through PySide6 (Qt for Python). The "
+               "versions in use could not be read.\n")
+    return (
+        running +
+        "\n"
+        "Qt is a cross-platform application framework developed by The Qt\n"
+        "Company Ltd and the Qt Project contributors. It is not part of\n"
+        "LogWeave: it is a third-party library, used here under its own\n"
+        "licence and carrying its own copyright.\n"
+        "\n"
+        "Qt is offered under a commercial licence from The Qt Company and\n"
+        "under open-source licences. LogWeave takes the GNU Lesser General\n"
+        "Public License v3, whose full text -- and the GPL v3 it incorporates\n"
+        "-- are printed below, and what that commits this build to is set out\n"
+        "next. Qt's own account of its licensing is at https://qt.io/licensing\n"
+        "and the project's at https://qt.io.\n"
+    )
+
+
+RULE = "=" * 78
+
+REQUIRED_TEXTS = ("LGPL-3.0.txt", "GPL-3.0.txt")
+"""
+The two texts SPEC 16.1 requires About to carry. The LGPL is written as
+additional permissions on top of the GPL and incorporates it by reference, so
+the LGPL alone is half a licence.
+"""
+
+
+def licences_text() -> str:
+    """
+    One page for everything LogWeave ships that is not LogWeave.
+
+    **This used to be two tabs and the second was mostly a copy of the first.**
+    `licensing.manifest` already ends with the LGPL and the GPL in full -- it
+    is the file that ships beside the binary, and those texts are the point of
+    it -- so a separate Qt tab appending them again put about 1,700 duplicated
+    lines in the dialog and left a reader to work out which copy was
+    authoritative. They are one document: Qt, then everything else, then the
+    texts.
+
+    Qt leads because it is the only dependency whose terms constrain how
+    LogWeave may be *packaged*; the rest are permissive and need attribution,
+    which the manifest gives them. The runtime statement -- which Qt is
+    actually loaded -- comes from this layer, because `licensing` is Qt-free
+    and must stay that way (SPEC 1).
+
+    **The tail guard is the compliance bit.** `licensing.manifest` omits a
+    licence text it cannot find, silently, which is exactly how a build that
+    lost `--add-data` would present a tab that looks complete. So each
+    required text is checked for by *its own content* and appended if the page
+    does not already carry it -- or, if the vendored file is gone, replaced by
+    a statement that the build is wrong.
+
+    By content and not by headline, because a dependency may ship a copy of
+    the GPL inside its own terms -- one here does, through the GCC runtime
+    exception -- and a page that found that copy would report a licence it had
+    not actually included.
+    """
+    parts = [
+        RULE,
+        "Third-party licences -- Qt, and everything else LogWeave ships",
+        RULE,
+        "",
+        "Qt first, because it is the only one whose terms constrain how this",
+        "application may be packaged. Then the generated manifest: every other",
+        "dependency, what it is licensed under, and its own text. The full",
+        "licence texts are at the end.",
+        "",
+        qt_about_text(),
+        third_party_text(),
+    ]
+    for name in REQUIRED_TEXTS:
+        body = licensing.bundled(name).strip()
+        if body and body in "\n".join(parts):
+            continue                      # the manifest already printed it
+        parts += [RULE, name, RULE, ""]
+        parts.append(body or f"{name} is not present in this build. It should "
+                             "be -- see SPEC 16.1.")
         parts.append("")
     return "\n".join(parts)
 
@@ -178,8 +302,8 @@ class AboutDialog(QDialog):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._about_page(), "&About")
         self.tabs.addTab(_reader(credits_text()), "&Credits")
-        self.tabs.addTab(_reader(third_party_text()), "&Third-party")
-        self.tabs.addTab(_reader(qt_text()), "&Qt / LGPL")
+        # "&&" is a literal ampersand in a Qt label; the mnemonic is the L.
+        self.tabs.addTab(_reader(licences_text()), "&Licences: third-party && Qt")
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)
@@ -214,9 +338,9 @@ class AboutDialog(QDialog):
         rows.addStretch(1)
 
         small = QLabel(
-            "LogWeave is MIT licensed. It uses Qt under the LGPL v3 \u2014 see "
-            "the <b>Qt / LGPL</b> tab for the terms and for how Qt is used "
-            "here, and <b>Third-party</b> for everything else it ships.")
+            "LogWeave is MIT licensed. It uses Qt under the LGPL v3 \u2014 the "
+            "<b>Licences</b> tab has the terms, how Qt is used here, and "
+            "everything else LogWeave ships.")
         small.setWordWrap(True)
         small.setTextFormat(Qt.TextFormat.RichText)
         rows.addWidget(small)
@@ -228,18 +352,10 @@ class AboutDialog(QDialog):
         report -- a version string you have to retype by hand gets retyped
         wrong.
         """
-        qt = ""
-        try:
-            from PySide6 import __version__ as pyside_version
-            from PySide6.QtCore import qVersion
-            qt = f"PySide6 {pyside_version} / Qt {qVersion()}"
-        except Exception:                                # pragma: no cover
-            qt = "PySide6 (version unavailable)"
-
         facts = [
             ("Version", __version__),
             ("Build", build_description()),
-            ("Qt", qt),
+            ("Qt", qt_version_line()),
             ("Python", f"{platform.python_version()} "
                        f"({platform.python_implementation()})"),
             ("System", f"{platform.system()} {platform.release()}"),

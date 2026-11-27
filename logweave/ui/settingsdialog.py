@@ -534,7 +534,9 @@ class _AppearancePage(QWidget):
         self.lane_width.setValue(current.lane_width)
         self.lane_width.setSuffix(" px")
         self.lane_width.setToolTip(
-            "Width of the coloured bar identifying each source (FR-28).")
+            "Width of the coloured bar identifying each source (FR-28). "
+            "One pixel keeps the cue and gives the message column the rest; "
+            "the alias column still says which file in words.")
         form.addRow("&Source lane width", self.lane_width)
 
         columns = QGroupBox("Columns")

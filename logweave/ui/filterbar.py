@@ -180,6 +180,7 @@ class FilterBar(QWidget):
                 lambda on, level=level: self._severity_toggled(int(level), on))
             menu.addAction(act)
             self._severity_acts[int(level)] = act
+        theme.widen_menu(menu)
 
     def set_sources(self, names: list[str]) -> None:
         """
@@ -206,6 +207,12 @@ class FilterBar(QWidget):
             self._source_menu.addAction(act)
             self._source_acts.append(act)
         self._source_button.setEnabled(bool(self._names))
+        # A file name is the longest label this bar ever shows, and the native
+        # style measures a popup with no margin past the end of one (see
+        # `theme.widen_menu`), so the longest name was the one that lost its
+        # tail. Re-measured here rather than once at construction because the
+        # names arrive with the session.
+        theme.widen_menu(self._source_menu)
         self._refresh_labels()
 
     # ------------------------------------------------------------------

@@ -560,7 +560,13 @@ def test_lane_width_is_configurable_within_the_specified_range(view):
     view.set_lane_width(4)
     assert view.lane_width == 4
 
+    # One is a width a reader can ask for, not a value that gets clamped away:
+    # the floor was four until it was read as "four is the narrowest legible
+    # lane", which is not the same claim as "four is the narrowest useful one".
     view.set_lane_width(1)
+    assert view.lane_width == 1
+
+    view.set_lane_width(0)
     assert view.lane_width == theme.LANE_WIDTH_MIN
     view.set_lane_width(99)
     assert view.lane_width == theme.LANE_WIDTH_MAX
@@ -584,6 +590,20 @@ def test_the_lanes_compress_once_there_are_too_many_sources(view, monkeypatch):
 
     monkeypatch.setattr(theme, "LANE_COMPRESS_ABOVE", 1)
     assert view.lane_pitch == theme.LANE_WIDTH_COMPRESSED
+
+
+def test_compressing_never_widens_a_lane_the_reader_narrowed(view, monkeypatch):
+    """
+    Compression is a ceiling on the pitch, not the pitch itself.
+
+    It exists to stop forty lanes eating the message column, so applying it to
+    a reader who has already asked for a one-pixel lane would do the opposite
+    of what it is for -- and would do it on the view with the most files on it,
+    which is the one they narrowed the gutter for.
+    """
+    view.set_lane_width(1)
+    monkeypatch.setattr(theme, "LANE_COMPRESS_ABOVE", 1)
+    assert view.lane_pitch == 1
 
 
 def test_the_lane_width_is_remembered(window):

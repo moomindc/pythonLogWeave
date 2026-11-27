@@ -663,7 +663,9 @@ class MergedLogView(QAbstractScrollArea):
         tell files apart, which is what it is for.
         """
         if len(self.session.sources) > theme.LANE_COMPRESS_ABOVE:
-            return theme.LANE_WIDTH_COMPRESSED
+            # `min`, not the constant: a reader who asked for a 1px lane does
+            # not get a 2px one back because they opened a twenty-first file.
+            return min(self._lane_width, theme.LANE_WIDTH_COMPRESSED)
         return self._lane_width
 
     @property

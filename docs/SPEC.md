@@ -1503,12 +1503,14 @@ read by both this view and the minimap that maps it (§8.3).
 
 ### 9.2 Source lanes (FR-28)
 
-A fixed-width gutter on the right, `k` lanes of 4–12px. A row fills its own
-source's lane with that source's colour. Colours come from a qualitative palette
-with stable assignment by source order, chosen for distinguishability at 6px and
-checked against both themes and common colour-vision deficiencies. Beyond ~20
-sources, lanes compress to 2px and the alias column (FR-29) becomes the primary
-cue.
+A fixed-width gutter on the right, `k` lanes of 1–12px, 4px by default. A row
+fills its own source's lane with that source's colour. Colours come from a
+qualitative palette with stable assignment by source order, chosen for
+distinguishability at 6px and checked against both themes and common
+colour-vision deficiencies. Beyond ~20 sources, lanes compress to **at most**
+2px and the alias column (FR-29) becomes the primary cue — a ceiling on the
+pitch rather than the pitch itself, so a 1px lane the reader asked for is left
+as it is.
 
 ### 9.3 Frame budget
 
@@ -3279,7 +3281,7 @@ that every dependency declared for a shipped build is imported by something.
 |---|---|
 | Third-party licence manifest | **Built.** `logweave/licensing.py` resolves the dependency graph from our own roots and generates `THIRD-PARTY-LICENSES.txt`; `python -m logweave.licensing` regenerates it, and `build_exe.py` runs it before PyInstaller so `--add-data` has it to collect. 2,386 lines over 7 packages |
 | Qt's LGPL text in the bundle | **Built**, and it had to be **vendored**: PySide6's wheels do not carry it. Their `dist-info/licenses/` holds only `LicenseRef-Qt-Commercial.txt` — the commercial *alternative* — while the metadata declares `LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only`. So `logweave/licenses/` carries the canonical FSF texts, **both of them**: LGPLv3 is written as additional permissions on top of GPLv3 and incorporates it by reference, so the LGPL alone is half a licence |
-| An About dialog | **Built.** `logweave/ui/aboutdialog.py`, under a new Help menu, with four tabs: version, credits, the generated manifest, and the Qt statement followed by both licence texts in full. A checkout has no generated manifest, so it builds one live and **labels it as not a release's** — a manifest from a developer's venv is not a statement about what anybody was shipped |
+| An About dialog | **Built.** `logweave/ui/aboutdialog.py`, under a new Help menu, with four tabs: version, credits, the generated manifest, and the Qt statement followed by both licence texts in full. A checkout has no generated manifest, so it builds one live and **labels it as not a release's** — a manifest from a developer's venv is not a statement about what anybody was shipped. *Amended after 1.0, to **one Help entry and three tabs**, because both of the removed things were duplicates. `QApplication.aboutQt` was a second Help entry answering the first one's question: 16.1 asks for Qt's terms in About, not for Qt's own box, and two entries both answering "what is this built on" sent a reader to the one that did not also answer "what did I agree to". What that box stated — the Qt version loaded, that Qt is a third party's work under its own copyright, that it is available commercially as well as openly, and where The Qt Company's account of that is — now leads the licence tab, and `tests/ui/test_about.py` pins all four so the merge cannot quietly lose one. The Qt tab then went the same way: the manifest **already ends with the LGPL and the GPL in full**, so appending them again printed ~1,700 lines of licence twice with nothing to say which copy governed. One **Licences** tab now carries Qt, the manifest, and the texts once. The dialog checks for each required text **by its own content** before appending it — not by its headline, since a dependency ships its own copy of the GPL through the GCC runtime exception — and says a file is missing rather than dropping it the way `manifest` does.* |
 | Licences beside the binary | Both places, and every file in both. Plain files at the top of the build — the three licence texts plus `LICENSE` and `NOTICE` — are what someone who unzips it reads, and LGPL compliance is about that person. The same five are collected into `_internal/logweave/licenses/`, which is what About reads: a frozen build cannot reach the `NOTICE` at the top of its own directory, since that copy is on no import path, so without collecting it the Credits tab showed a paraphrase of the attribution instead of the attribution |
 | Authenticode signing | **Still not done, and now pending rather than absent.** `--sign` drives `signtool` with `--sign-sha1` (a certificate in the store, where the key is never written to a file) or `--sign-pfx`. Timestamping is not a flag: an Authenticode signature without a trusted RFC 3161 timestamp stops validating the day the certificate expires and takes every distributed copy with it. A signature that does not verify fails the build, because a broken signature reads as deliberate. **LogWeave has no code-signing certificate, so released builds are unsigned and SmartScreen will warn**; the build says so on every unsigned run |
 | NFR-12 start | **Measured, decomposed, and the budget split rather than defended.** Warm it passes by 2.4× and is stable to a few milliseconds — **820 ms best of nine, 824 ms median**. Cold it misses: 2606, 2924 and 3553 ms on three builds against 2000 ms, and each is a floor. The decomposition is what settled it: Qt and numpy alone are 458 ms warm and neither can leave the path, so they extrapolate to roughly the whole budget before a line of LogWeave runs, and only ~20 ms of LogWeave's own 308 ms is deferrable. **Nuitka declined on the evidence** — it compiles the one term that is not the problem. See below |
