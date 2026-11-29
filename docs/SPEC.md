@@ -644,6 +644,26 @@ UI (NFR-22). Eviction is by access time, not creation time: the set of logs
 someone keeps coming back to predicts what they will open next far better than
 the order they first opened them in.
 
+**As built (M9), and the gap 1.1 closes.** `sidecar.sweep()` is implemented and
+unit-tested -- LRU by `st_atime`, `DEFAULT_CAP_BYTES = 10 GiB` -- and **nothing
+in the application calls it**. So the cap above is neither enforced nor
+configurable: it is a module constant with no setting behind it. What deletes a
+sidecar today, in full, is `_prune_older` on a successful write -- which retires
+the previous sidecar *for that same path* -- and `MainWindow.clear_cache` behind
+File -> Clear Index Cache, which deletes every one of them. There is no third
+thing, and nothing ages out.
+
+**The cap is also not the leak.** A sidecar is keyed by path, size and mtime, and
+`_prune_older` fires only when that same path is indexed again, so a log that is
+deleted, renamed or moved leaves a sidecar nothing can supersede and nothing will
+revisit. Measured after one day of benchmarking against another editor: 671 MB in
+`%LOCALAPPDATA%\LogWeave\index`, **667 MB of it indexing a throwaway 2.1 GB
+corpus under `C:\temp`** -- a sidecar runs about 30% of log size at the corpus's
+90-byte lines. An LRU sweep would have evicted none of it until the cache crossed
+10 GB, because every entry had been read minutes earlier. Orphan eviction is
+therefore a **separate pass** from the cap rather than a mode of it, and both are
+`BACKLOG.md` item 13.
+
 **`head_len`, and why the head hash is not a fixed window.** The digest is
 compared over the number of bytes the sidecar recorded, not over a fixed 64KB.
 A log under 64KB would otherwise hash its entire contents, so appending a line
@@ -3408,7 +3428,332 @@ log viewer gets used, and without it they get a blank window.
 | **M9** ✅ | Packaging, signing, cold-start tuning, docs; the TOML rule set import/export owed since M4 (§10.1, §12.3) | **FR-31 complete, NFR-12 measured and then split, NFR-19 met in every part but the signature.** The bundle now carries what it has to before it can be handed to anyone (§16.2): a generated third-party manifest, Qt's LGPL *and* GPL texts — vendored, because PySide6's wheels ship only the commercial alternative — an About dialog that makes them reachable, and `--sign` driving `signtool` with a **mandatory** RFC 3161 timestamp, since an untimestamped Authenticode signature stops validating the day the certificate expires and takes every distributed copy with it. 20 MB of Qt nothing loads is pruned, each name verified by deleting it and launching. Built §6.3's parallel checkpoint build: a time partition across *threads* — not processes, because the build is pure NumPy and `np.lexsort` releases the GIL where `re` does not — **3.3×**, taking a warm reopen of 12.0 M rows from 1554.9 ms to 473.8 ms and moving NFR-4's crossing point from ~15 M rows to ~50 M. Not §6.3's estimated 7.5×: the ceiling is memory bandwidth, the same one §5.3 met for indexing. Two measurement mistakes inside that work are worth as much as the speedup — candidate cuts were sampled *proportionally* per source, so time-aligned sources' samples collapsed under `np.unique` and capped parallelism at four threads with four idle; and finer windows measured **slower** (5×400k = 74 ms against 160×12.5k = 235 ms), which is why `BUILD_WINDOW_ROWS` is its own constant rather than sharing `WINDOW_ROWS`. Rewrote §12.3 a second time: `settings.toml` is now never built at all, because the name described a preference file and what was wanted was a shareable document — shipped as §10.1's import and export of a rule set, whose five-milestone deferral turned out to rest on a constraint that had stopped being true at M8 (`tomllib` is read-only, but the profile writer had already settled that by emitting TOML by hand). **The milestone's real finding was a crash that predated it**: an access violation in the background-indexing machinery, 1 in 5 runs at the previous commit and amplified to 4 in 5 by the parallel build — which is the only reason eight green milestones' worth of it became findable. Three causes, all the same mistake in §13's terms: the window released an object a live thread was still using. The load-bearing one was `self._worker = None` dropping the last Python reference to a *parentless* `QObject` from the main thread while the worker thread was still inside the `finished` emission that had invoked the slot. 0 in 30 after the fix. Most of the hunt was spent reading the **wrong thread's stack** — `faulthandler` prints every thread and the faulting one is not first — and two of the experiments that cleared the wrong suspects had themselves run nothing, so `docs/BACKLOG.md` item 0 records the method rather than just the fix. Also retired, after four attempts, the clipboard flakiness that had been half-explained since M7 (§15.2). **NFR-12 was the milestone's other lesson, and it is about budgets rather than start-up.** Measured for the first time, it missed cold (2606–3553 ms over three builds, each a floor) and passed warm with reproducible ease (824 ms median of nine). Decomposing it settled what to do: `QtWidgets` is 246 ms warm and `numpy` 213 ms, neither can leave a path whose window constructs a `Session`, and only 19.6 ms of LogWeave's own 308 ms is deferrable — so Qt and numpy alone account for about the entire 2.0 s, and **§16's named Nuitka fallback was declined on the evidence** instead of taken, since it compiles the one term that is not the problem. The budget was **split**: warm is what a build can gate on, cold is reported with its decomposition. What made 2.0 s unreachable was not the implementation but the decision to build on Qt and numpy, which is the right decision — and a budget no choice in the application can move is the wrong thing to gate on. **M9 closes with one obligation deferred rather than met**: Authenticode signing. The mechanism is built and verified; a certificate is a purchase and an identity-validation process, so it moves to 1.1 and v1.0 ships unsigned with the consequence stated rather than discovered — the single place phase 1 knowingly falls short of an **M** requirement (NFR-19). It is the cheapest kind of deferral: signing is a post-processing step over a finished one-folder build, so 1.1 signs the same artefact without a rebuild. **v1.0.** |
 
 Phase 2 (Event Log) begins with a new `LogSource` implementation and a spill file;
-by construction it needs no change to layers 2–4.
+by construction it needs no change to layers 2–4. **Designed in §18**, whose
+M10a exists to test that claim rather than inherit it.
+
+---
+
+## 18. Phase 2 — Windows Event Log (FR-10, D3)
+
+Written 2026-11-27, before any code, because §18.5 names one unknown that
+decides the shape of everything else and the project's habit is to measure
+first and write the design on the evidence (M0, M6, M9).
+
+**The premise, restated from §3.1:** the indexer requires exactly two things of
+a source -- random-access byte reads and an extent that may grow. A
+record-oriented source satisfies that by serialising its records into a local
+spill file and exposing *that*. Everything in this section is therefore source
+layer and UI; **layers 2-4 are untouched**, and that claim is testable rather
+than hopeful, because the spill is an ordinary append-only text file and
+`FollowEngine.apply` cannot tell what wrote it.
+
+### 18.1 One source class, not two
+
+§3.2's table implies two implementations, `EvtxSource` and `EventChannelSource`,
+and `SourceKind` already carries `EVTX` and `EVENT_CHANNEL` for them.
+**Superseded: one `EventLogSource` with a locator that is either a channel path
+or a file path.**
+
+The Windows Event Log API reads a saved `.evtx` file and a live channel through
+the *same* query call, distinguished by one flag -- `EvtQueryFilePath` against
+`EvtQueryChannelPath`. Two classes would share the rendering, the spill writer,
+the severity mapping, the provider-metadata cache and the failure taxonomy, and
+differ in three things: that flag, whether `watch()` returns a watcher, and how
+the spill is cache-keyed (§18.3). Three differences do not earn two classes.
+
+`SourceKind` keeps both members, because they are not redundant: they are what
+the UI labels a source with, what the profile writes (§12.1) and what the cache
+key folds in. The kind describes the *locator*, and one class serves both.
+
+### 18.2 The spill file
+
+**Rendering happens at ingest, and that is forced rather than chosen.** The
+index stores byte offsets into what the source serves (§3.1 `data_start`), so
+the text an offset points at has to exist before anything can be indexed. There
+is no design in which an event is rendered lazily on the paint path, because the
+paint path is handed a byte range and nothing else. This is the constraint that
+makes §18.5's measurement load-bearing: ingest throughput *is* the feature's
+performance story.
+
+**Location.** `source.gzipped.cache_dir()` -- `%LOCALAPPDATA%\LogWeave\cache`,
+alongside the decompressed-gzip copies, under the same LRU as §5.4. D12's
+precedent is exact: materialise once, then hand the result to a plain
+`FileSource` and let one indexing path serve both.
+
+**The line shape**, which is a load-bearing schema decision and not a
+presentation one:
+
+```
+2026-11-27T14:03:22.123456Z  ERROR  Service Control Manager[7036]  The Print Spooler service entered the stopped state.
+2026-11-27T14:03:22.981204Z  INFO  Microsoft-Windows-Kernel-General[16]  Registry hive written.
+  detail: configuration \??\C:\Users\Dan\ntuser.dat
+```
+
+Four properties, each one earning its place:
+
+1. **The leading timestamp is the ISO family with a `T` separator, microsecond
+   fraction and `Z`.** `index.layouts._iso_family()` already synthesises exactly
+   that variant, so detection lands on the fixed-position vectorised path
+   (§4.4) with no new format and no new code. Event Log timestamps are
+   100-nanosecond FILETIME; §2.2 truncates to microseconds, so the conversion
+   is lossy in the same way and to the same degree as every other source.
+2. **Continuation lines are indented.** M8a draws multi-line entries in full and
+   `session.rowshape` already defines what an entry's display lines are, so a
+   multi-line event description needs nothing new -- *provided* no continuation
+   line can be mistaken for a new entry. Indentation settles that absolutely,
+   because detection anchors at line start. An event description that itself
+   contains a line beginning with a date is therefore harmless, which it would
+   not be under any scheme that relied on the description not doing so.
+3. **The severity word is written into the line.** The level is known exactly
+   from the record, so writing a word for the text classifier to re-derive looks
+   like throwing certainty away. It is the right trade anyway: it keeps one
+   indexing path, it costs nothing, and `index.severity`'s classifier is already
+   the thing that colours every other source. The escape hatch, if §18.5's
+   measurement shows misclassification that matters, is for the source to supply
+   a severity array the indexer adopts instead of deriving -- noted here so the
+   decision is reversible, and **not built on speculation**.
+4. **LF, UTF-8, no BOM.** We own this file, so the encoding is *declared* rather
+   than sniffed: `EncodingInfo` is constructed, §3.3's detection is skipped, and
+   `data_start()` is 0. One fewer thing that can be wrong about a file nobody
+   else writes.
+
+**Levels map as follows.** Windows has six, `index.severity.Severity` has eight:
+
+| Windows level | Word written | `Severity` |
+|---|---|---|
+| 1 Critical | `CRITICAL` | 7 |
+| 2 Error | `ERROR` | 6 |
+| 3 Warning | `WARNING` | 5 |
+| 4 Information | `INFO` | 3 |
+| 5 Verbose | `DEBUG` | 2 |
+| 0 LogAlways | `NOTICE` | 4 |
+
+Five of the six are obvious. `LogAlways` is the judgement call: it means "record
+this whatever the configured level", which is a statement about filtering rather
+than about severity, and the events that use it are normal-but-mandatory.
+`NOTICE` is §10.1's "normal but significant" and sits below the WARNING floor
+that M7's correction established, so a channel full of them does not come out
+entirely coloured -- which is the defect that correction existed to fix.
+
+### 18.3 Cache keying, and why the live case is durable
+
+Two cases, and they differ more than they look.
+
+**A saved `.evtx` file** is keyed exactly like a decompressed gzip: canonical
+path, size, `mtime_ns`, plus a **render-format version**. Reusable across
+sessions, invalidated by the file changing, and retired wholesale when the line
+shape in §18.2 changes -- the same role `parser_version` plays for a sidecar
+(§5.4), and it must be in the key from the first commit, because the alternative
+is a stale spill in a shape the current indexer misreads.
+
+**A live channel** has no mtime, and the obvious reading -- that its spill is
+therefore session-scoped scratch -- **is wrong, and discarding it would throw
+away the best property this feature has.** An Event Log channel is a circular
+buffer: at its size cap Windows overwrites the oldest records. That is the same
+shape as §7.2's truncation-in-place, which M6 recorded as *honestly
+unachievable* for files, because when bytes are overwritten the history is gone.
+
+Here it is achievable. The spill is append-only and **we own it**, so it retains
+records the channel itself has discarded. Making the spill durable -- keyed on
+channel path plus prefilter (§18.7) plus render-format version, carrying the
+resume bookmark (§18.5) in a header -- means a week of following the Security
+channel leaves a week of history on disk, where Windows kept perhaps a day. A
+session-scoped spill would discard that at every exit.
+
+**This makes backlog item 13 load-bearing rather than tidy.** A durable,
+monotonically growing spill with no user-visible path is precisely the thing a
+10 GiB LRU cap exists to bound, and `sidecar.sweep()` is currently called by
+nothing but its own tests. **Item 13 is a prerequisite of this section, not a
+neighbour of it**, and is re-ordered accordingly in `docs/BACKLOG.md`.
+
+### 18.4 Reading: `wevtapi.dll` through `ctypes`
+
+The call sequence, all in `wevtapi.dll`, Vista and later:
+
+| Call | Role |
+|---|---|
+| `EvtQuery` | Opens the locator -- channel or file, one flag apart (§18.1) |
+| `EvtNext` | Pulls a batch of event handles; batch size is a tuning knob |
+| `EvtCreateRenderContext` + `EvtRender` | System properties (`TimeCreated`, `Level`, `Provider`, `EventID`, `Computer`) without parsing XML |
+| `EvtOpenPublisherMetadata` + `EvtFormatMessage` | The human-readable description -- see below |
+| `EvtSubscribe`, `EvtCreateBookmark`, `EvtUpdateBookmark` | Follow and resume (§18.5) |
+| `EvtOpenChannelEnum`, `EvtNextChannelPath` | The channel picker (§18.7) |
+| `EvtClose` | Every handle above, including each event handle in every batch |
+
+**`ctypes`, not `pywin32`.** `pywin32` wraps these same functions and would save
+a day of prototype declarations. It is declined on the rule the engine is built
+on: numpy is its only hard dependency, and that rule is what makes
+`tests/test_architecture.py`'s enforcement possible and the `core` CI job
+meaningful. M9 removed three dependencies that had been *declared and never
+imported* and had to generate a third-party licence manifest for everything the
+bundle ships (§16.1). A ~10 MB addition and another manifest entry, to buy
+boilerplate, is the same trade M9 unwound. `ctypes` is in the standard library
+and the prototype surface above is small and stable.
+
+**Two alternatives rejected, and one kept as scaffolding.**
+
+* **Parsing `.evtx` ourselves** (the pure-Python `python-evtx` shape) is the
+  *only* way to read a saved file on Linux or macOS, which NFR-18 makes worth
+  recording. It cannot read a live channel, it is slow, and -- decisively -- it
+  **cannot produce descriptions at all**, because the message templates live in
+  Windows publisher binaries it has no access to. Noted as a possible non-Windows
+  path for saved files; not phase 2.
+* **`wevtutil` / `Get-WinEvent` in a subprocess** is a process per batch, no
+  subscription, and PowerShell start-up per invocation. Not shippable. **Kept as
+  the M10a scaffold**, because it can produce a real spill file today and prove
+  the §18.2 line shape against the existing indexer before any `ctypes` exists.
+
+**Import must be lazy and platform-guarded.** NFR-18 forbids structurally
+blocking Linux and macOS, and §14's NFR-12 decomposition showed only 19.6 ms of
+LogWeave's own start-up is deferrable -- so `wevtapi` is loaded on first use by
+an event source, not at module import. A session with no event sources must not
+pay for this, and the engine must still *import* on Linux.
+
+### 18.5 The unknown that decides everything: `EvtFormatMessage`
+
+**This is the one term nobody can presently put a number on, and M10a exists to
+measure it before the rest is designed.**
+
+What is stored in an event record is an event ID and the variable insertion
+strings. The sentence a user recognises --
+
+> The Service Control Manager started the Print Spooler service.
+
+-- is a *template* in a message resource belonging to the publisher, which
+`EvtFormatMessage` loads and fills. Event Viewer does this at display time; we
+must do it at ingest (§18.2). So the feature's throughput is the cost of
+`EvtOpenPublisherMetadata` once per provider -- cacheable, and a channel has
+tens of distinct providers, not thousands -- plus `EvtFormatMessage` once per
+event, which is not cacheable and loads from a resource DLL.
+
+**M10a measures exactly two numbers**: events per second rendered with
+`EvtRender` values only, and with `EvtFormatMessage` as well. The ratio decides
+whether descriptions are rendered unconditionally, rendered under a progress
+path, or made a per-source option. **No design here is written past that
+measurement**, which is the mistake §7.4 and §11 both record being made and
+then corrected.
+
+**It also fails, routinely, and the degradation is part of the feature.** When
+the publisher is uninstalled, or the `.evtx` came off another machine, the
+template is absent -- this is Event Viewer's own *"The description for Event ID
+… cannot be found"*. The spill then carries the structured `EventData` fields
+rendered as `name=value` pairs, which is strictly more useful than the error
+text Event Viewer shows, and the line shape in §18.2 accommodates it without
+change. **A missing template is not an error and must never fail an open.**
+
+### 18.6 Follow: a pull subscription, and what it gives that files cannot
+
+`EvtSubscribe` offers a callback or a signalled event object, and **the choice
+is forced: a signal handle, never a callback.** A callback is invoked on an OS
+thread-pool thread, which is exactly what §7.4 and `session/follow.py` forbid --
+a thread we do not own, re-entering source state the paint path reads. With a
+signal handle we own the thread: wait, `EvtNext` to drain, render, append, reset,
+loop.
+
+**The watcher writes, and that is a deliberate relaxation of §7.4's rule.**
+`source.poller` does the least it possibly can -- record which source moved, set
+a flag -- because classification needs the owning thread's handle. An event
+subscription cannot work that way: the records are obtainable *only* through the
+subscription handle, and if the thread that holds it does not drain and
+serialise them, nothing can. So the subscription thread does the whole ingest,
+including the expensive rendering of §18.5.
+
+The safety argument is §7.3's, and it is why this is sound without a lock:
+
+* the subscription thread is the **only** writer, and it only ever **appends**;
+* it publishes the new extent **last**, after the bytes are durable;
+* the owner thread only ever reads **below** the published extent;
+* so a reader can never see a byte range that is not fully written, and the
+  partial-line rule (`index.appending.safe_end`) is unchanged.
+
+The ingest cost therefore lands **off** the UI thread, which gives NFR-8 a
+better guarantee than files have: a rendering backlog appears as latency before
+new rows show up, not as a stalled frame. And because the spill is a file that
+got longer, `FollowEngine.apply`, `Histogram.extend` and
+`MergeIndex.extend_checkpoints` are used **exactly as built**.
+
+**Bookmarks are strictly better than file identity.** `EvtCreateBookmark` and
+`EvtUpdateBookmark` yield a token that serialises to XML, so the durable spill
+(§18.3) carries its own resume point: reopening tomorrow continues precisely
+where it stopped, with no duplicate and no gap. `EvtSubscribeStartAfterBookmark`
+without `EvtSubscribeStrict` degrades to the nearest event after the bookmark;
+**with** `Strict` it *fails* when the bookmarked record has been overwritten.
+Use `Strict`, and treat its failure as information: it means the channel wrapped
+past our resume point, which is a gap the user must be told about rather than
+have silently closed. §7.2's `ChangeKind` has no member for it -- a new one,
+`GAPPED`, is owed, and it is the only addition this section makes below the
+source layer.
+
+### 18.7 Volume, prefilter, and the channel picker
+
+Most channels are capped at tens of megabytes, so a full drain is bounded and
+small. The stress case is a domain controller's Security channel at a 1 GB cap,
+or a Forwarded Events channel.
+
+**The mitigation is an XPath prefilter passed to `EvtQuery`, so Windows filters
+before the data reaches us** -- a time window and a minimum level, e.g.
+`*[System[TimeCreated[timediff(@SystemTime) <= 86400000]]]` for the last 24
+hours. It belongs in the open dialog as "last N hours" and "warning and above",
+defaulted rather than demanded. **The prefilter is part of the cache key**
+(§18.3): two spills over one channel with different windows are different data.
+
+`EvtOpenChannelEnum` lists the channels, of which a Windows install has
+hundreds, most empty. The picker should show them with their record counts and
+**mark the ones this user cannot read before one is chosen**, rather than
+failing after. The cheap readability test is an `EvtQuery` with a one-event
+limit, closed immediately; whether several hundred of those is fast enough to do
+eagerly is an M10d measurement, with a lazy per-row probe as the fallback.
+
+### 18.8 Permissions and the failure taxonomy
+
+The Security channel requires administrator rights (`SeSecurityPrivilege`);
+others require membership of **Event Log Readers**. Every row below must land on
+`SourceError` or `OpenReport` with a message naming the cause and the remedy,
+because the shape of this feature's failures is almost entirely
+permission-shaped and a generic failure is worthless to the person hitting it.
+
+| Condition | Treatment |
+|---|---|
+| `ERROR_ACCESS_DENIED` (5) | Named, with the group or elevation required. Not a crash, not a retry |
+| Channel does not exist | Named with the locator, distinguished from access denied |
+| Publisher template missing | **Not an error** (§18.5) -- structured fields instead |
+| Channel cleared or wrapped past the bookmark | `ChangeKind.GAPPED`, surfaced in the UI (§18.6) |
+| Corrupt or truncated `.evtx` | Index what was readable, report the cut, keep the rows |
+| Non-Windows platform | The source kind is **absent**, not broken (§18.4) |
+
+### 18.9 Threading, and §13's rule
+
+The subscription thread holds a subscription handle, a bookmark handle, a
+provider-metadata cache and an open spill file. §13 states the project's
+hardest-won rule, and M9 spent most of a milestone proving it: **an object a
+live thread uses must be held until that thread has finished.** The M9 access
+violation was a window setting `self._worker = None` from the main thread while
+the worker was still inside the emission that had invoked the slot.
+
+So: the source owns the thread, `close()` cancels the subscription, signals the
+thread, **joins it**, and only then closes handles -- and the window joins the
+source before releasing it, exactly as `closeEvent` already joins the indexing
+thread. Every `EvtClose` happens on the thread that opened the handle.
+
+### 18.10 Milestones
+
+| M | Deliverable | Proves |
+|---|---|---|
+| **M10a** | No UI. The §18.2 line shape, produced by the `wevtutil` scaffold (§18.4), opened and indexed by the existing pipeline. Then `ctypes` bindings for `EvtQuery`/`EvtNext`/`EvtRender`/`EvtClose`, and **the §18.5 measurement** | That layers 2-4 are genuinely untouched, measured rather than asserted; and the one number the rest of the design waits on |
+| **M10b** | `EventLogSource` for saved `.evtx`: spill, cache key, render-format version, severity mapping, open dialog path. No follow | The frozen case, against a locator that cannot change underneath it. Settles the format while nothing is moving |
+| **M10c** | Live channels: `EvtSubscribe` pull model, durable spill, bookmark, `ChangeKind.GAPPED` | **The claim that `FollowEngine` needs no change.** Also the history-retention property of §18.3 |
+| **M10d** | The channel picker, record counts, readability marking, the XPath prefilter | FR-10 complete; the Security-channel volume case bounded |
+| **M10e** | Structured payload as a detail treatment | **Closes ADR 5.** Event Log is what makes that ADR due -- it is the same feature the appendix defers for CSV and JSONL, and a structured source is what gives it a reason to exist |
+
+**Item 13 (cache housekeeping) precedes M10c**, per §18.3.
+
+**Remote channels are deep backlog, not phase 2.** `EvtOpenSession` with
+`EvtRpcLogin` would read another machine's channel directly, and it is cheap to
+add at M10d -- but it brings credential handling, an RPC firewall dependency and
+a failure class that is tedious to diagnose and worse to explain, against a use
+case that has not been identified. The substitute costs nothing: `wevtutil epl`
+exports a channel to an `.evtx` file, and M10b opens one. See `docs/BACKLOG.md`
+item 14.
 
 ---
 
@@ -3426,7 +3771,9 @@ Each gets a short `docs/ADR/NNN-*.md` when it is taken:
    the view (§14.1b) — and the atlas may be achievable in NumPy, which would
    settle this ADR without any native code.
 5. A readable-message-plus-detail-pane treatment for CSV and JSONL, post-v1 — the
-   enhancement D17 defers.
+   enhancement D17 defers. **Phase 2 makes this due rather than optional**: an
+   Event Log record is structured by nature, so §18.10's M10e is this ADR under
+   another name, and taking it there settles CSV and JSONL with it.
 6. Whether a VSS snapshot read (§7.1.1 rung 4) may be re-taken periodically to
    approximate follow on a locked file, or stays strictly one-shot.
 

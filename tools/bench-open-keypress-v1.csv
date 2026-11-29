@@ -1,0 +1,7 @@
+when,app,seconds,files
+27/11/2026 15:34:39.63,sublime,7.06,C:\temp\logweave-logs\app.log C:\temp\logweave-logs\database.log C:\temp\logweave-logs\gateway.log C:\temp\logweave-logs\soa.log C:\temp\logweave-logs\worker.log C:\temp\logweave-logs\syslog
+27/11/2026 15:35:08.55,logweave,2.46,C:\temp\logweave-logs\app.log C:\temp\logweave-logs\database.log C:\temp\logweave-logs\gateway.log C:\temp\logweave-logs\soa.log C:\temp\logweave-logs\worker.log C:\temp\logweave-logs\syslog
+27/11/2026 15:35:45.50,sublime,5.32,C:\temp\logweave-logs\app.log C:\temp\logweave-logs\database.log C:\temp\logweave-logs\gateway.log C:\temp\logweave-logs\soa.log C:\temp\logweave-logs\worker.log C:\temp\logweave-logs\syslog
+27/11/2026 15:36:02.63,sublime,9.63,C:\temp\logweave-logs\app.log C:\temp\logweave-logs\database.log C:\temp\logweave-logs\gateway.log C:\temp\logweave-logs\soa.log C:\temp\logweave-logs\worker.log C:\temp\logweave-logs\syslog
+27/11/2026 15:36:13.24,sublime,0.88,C:\temp\logweave-logs\app.log C:\temp\logweave-logs\database.log C:\temp\logweave-logs\gateway.log C:\temp\logweave-logs\soa.log C:\temp\logweave-logs\worker.log C:\temp\logweave-logs\syslog
+27/11/2026 15:36:49.69,logweave,1.56,C:\temp\logweave-logs\app.log C:\temp\logweave-logs\database.log C:\temp\logweave-logs\gateway.log C:\temp\logweave-logs\soa.log C:\temp\logweave-logs\worker.log C:\temp\logweave-logs\syslog

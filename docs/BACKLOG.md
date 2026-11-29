@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | Live — the ordered plan of record |
-| **Date** | 2026-11-26 |
+| **Date** | 2026-11-27 |
 | **Owner** | Dan |
 | **Companions** | [`PRD.md`](PRD.md) (what and why), [`SPEC.md`](SPEC.md) (how), [`../README.md`](../README.md) (what each milestone found) |
 
@@ -13,8 +13,9 @@ deferred to 1.1 as item 12. **M9's work is in the tree uncommitted**, which is
 the one thing standing between this document and a tagged v1.0.
 
 The **harness debt** that let item 0 and item 1 hide is now paid too, so what
-is left is Tier 2 -- measured, bounded and explicitly after v1.0 -- and item 12,
-the signing certificate.
+is left is Tier 2 -- measured, bounded and explicitly after v1.0 -- and items 12
+and 13: the signing certificate, and the sidecar cache housekeeping that SPEC
+§5.4 and PRD Q8 both already promise and nothing performs.
 
 This document exists because the remaining work is no longer organised by
 milestone. It is three different kinds of thing — a defect in shipped code, the
@@ -422,6 +423,95 @@ signs the same artefact v1.0 shipped unsigned. Nothing about this gets harder by
 waiting, which is what makes it the right thing to defer rather than the right
 thing to rush.
 
+### 13. Sidecar cache housekeeping -- the cap two documents promise and nothing enforces 🆕 **1.1, and a phase-2 prerequisite**
+
+**Found on 2026-11-27 while benchmarking a first open against Sublime Text. Not
+a defect in what the cache does -- invalidation is thorough -- but in what ever
+deletes from it.**
+
+`sidecar.sweep()` is built: LRU by `st_atime`, `DEFAULT_CAP_BYTES = 10 GiB`,
+four unit tests in `tests/unit/test_sidecar.py`. **Nothing in the application
+calls it.** Only the tests do. Two documents say otherwise:
+
+- **PRD §11.1 Q8** -- "LRU-capped at 10GB by default, clearable from the UI".
+  The second half is true.
+- **SPEC §5.4** -- "An LRU sweep enforces a configurable cap (default 10GB)".
+  Nothing enforces it, and nothing configures it either: the cap is a module
+  constant with no setting behind it. **Corrected in §5.4 as part of writing this
+  item**; PRD Q8 records the original decision and is corrected when this ships.
+
+What deletes a sidecar today, in full: `_prune_older` on a successful write --
+the previous sidecar *for that same path* -- and File -> Clear Index Cache
+(`MainWindow.clear_cache`, all of them at once). There is no third thing, and
+nothing ages out.
+
+**Orphans are the leak, and the cap would not have caught them.** A sidecar is
+keyed by path, size and mtime, and `_prune_older` fires only when that same path
+is indexed again -- so a log deleted, renamed or moved leaves a sidecar nothing
+can supersede and nothing will revisit. Measured: **671 MB after one day's
+benchmarking, 667 MB of it indexing a throwaway 2.1 GB corpus under `C:\temp`**
+(a sidecar is ~30% of log size at that corpus's 90-byte lines). Every one of
+those entries had been read minutes earlier, so an LRU sweep would have kept all
+of it until the cache crossed 10 GB.
+
+**The plan, cheapest first.** Each step stands alone; (a) and (b) together are
+the honesty fix, and both are small.
+
+| | Work | Why this way |
+|---|---|---|
+| a | Call `sweep()` after a successful `prepare` | The cache has just grown, and that code is already off the GUI thread (§5.3). One `stat` per entry. Makes SPEC §5.4 true, which is the cheapest correction available |
+| b | Usage in the menu label, computed on `aboutToShow`: `Clear Index Cache (362 MB in 20 files)` | `usage()` is called today *only after clearing*, so the cost cannot be seen without destroying the thing being measured. No new dialog and no new concept |
+| c | A cache block in the settings dialog: usage, the cap as a spin box, "Clear now" | §5.4 already promises "configurable". A cap belongs where it can be changed rather than in `DEFAULT_CAP_BYTES`. The dialog is open for item 6's work anyway |
+| d | An orphan pass, **separate** from the LRU | The header already carries `source.path`, so this is one page read per sidecar and needs no `format_version` bump. An orphan is worth dropping while far under the cap, which is exactly why it cannot be a mode of `sweep()` |
+
+**The trap in (d), which is why it is specified here and not just listed.** A log
+on an unmounted share or an ejected USB drive is indistinguishable from a deleted
+one by `exists()` alone. The pass must **skip** an entry whose *volume* is absent
+rather than count it as an orphan -- otherwise reconnecting a drive silently
+costs a full re-index of everything on it, which is the cache's purpose
+inverted, and it lands on the reader least able to explain why.
+
+Unmeasured: what (a) costs on a cache of thousands of entries. One `stat` each,
+so the shape is known even where the constant is not.
+
+**Re-scoped on 2026-11-27: this now blocks phase 2 rather than merely preceding
+it.** SPEC §18.3 makes a live Event Log channel's spill file *durable* -- keyed
+on channel and prefilter, carrying its resume bookmark, appended to on every
+reopen -- because that is what retains the records Windows itself overwrites at
+the channel's size cap. A monotonically growing file in the cache directory,
+with no path the user ever sees, is exactly what a 10 GiB LRU cap exists to
+bound, and nothing in the application calls `sweep()`. **(a) lands before
+M10c.** The rest of this item keeps its 1.1 scheduling.
+
+### 14. Remote Event Log channels ⏸ **DEEP BACKLOG**
+
+**Scoped out of phase 2 on 2026-11-27 while writing SPEC §18, and the reason is
+an absent use case rather than a cost.**
+
+`EvtOpenSession` with `EvtRpcLogin` reads another machine's channel over RPC, and
+it would slot into M10d for perhaps a day: everything above it is identical,
+because a remote channel is just another locator (SPEC §18.1) and the query,
+render and spill path does not care where the records came from.
+
+What it brings with it is all of the cost. Credentials to collect, store and
+fail on; an RPC dependency a default Windows firewall blocks; and a failure
+class -- *"it timed out, and the reason is one of five things on a machine you
+are not sitting at"* -- that is tedious to diagnose and worse to explain in a
+message box. FR-7a's credential vault is already deferred to 1.1 as a whole
+piece of work, so this would be a second consumer of a vault that does not
+exist, and the first one is not built.
+
+**The substitute costs nothing and works today.** `wevtutil epl <channel>
+<file>.evtx` exports a channel to a file, and M10b opens one. The remote case is
+therefore served by one command the user already has; what is deferred is the
+convenience of not typing it, which is the cheapest thing in this document to
+defer.
+
+**Revisit when** it is asked for twice, or when FR-7's SSH work builds the
+credential vault -- at which point this stops being a feature and becomes a
+locator plus a login struct.
+
+
 ## Tier 2 — measured breaches, bounded, after v1.0
 
 In this order. SPEC §14.2 carries the detail; the numbering there is its own.
@@ -449,7 +539,9 @@ them is what PRD §10's phase-1 text explicitly allows.
 | FR-36 | Line wrapping | **Cut.** Interacts badly with M8a's variable row heights, which have only just landed |
 | FR-20 | Clip to a time window, "clip to the span of file X" | **Cut.** FR-45's time filter and FR-48's timeline drag already cover the need |
 
-`FR-10` / `FR-11` (Event Log, syslog) are phases 2 and 3 by construction.
+`FR-10` (Event Log) is **designed in SPEC §18** and scheduled there as M10a-e,
+with remote channels cut to item 14 above. `FR-11` (syslog) is phase 3 by
+construction.
 `FR-40` (split view) and `FR-55` (derived sources) are **C** and unscheduled.
 
 ---
@@ -550,7 +642,12 @@ runs per push. Guarded by `tests/unit/test_harness.py` (11 tests).
 harness ✅             the gigabyte set is one command; the paint bench is
                        sensitive again, and says so when it is not
 7 → 10 → 11 → 8 → 9    performance, re-measuring 9 first
-FR-39 if it fits; 1.1 opens with item 12 (signing) and FR-7
+FR-39 if it fits; 1.1 opens with item 12 (signing), then 13 (cache
+                       housekeeping -- a, b small) and FR-7
+phase 2                M10a measures `EvtFormatMessage` before the rest is
+                       designed (SPEC §18.5); item 13(a) lands before M10c,
+                       because a durable spill is what the 10 GiB cap bounds
+                       (SPEC §18.3); item 14 is out of scope
 ```
 
 Items 1, 3 and 4 are done, and together they are what the application now
