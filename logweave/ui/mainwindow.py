@@ -47,6 +47,8 @@ from ..session.follow import FollowEngine
 from ..session.nav import AT_LEAST
 from ..session.rowformat import PRESET_LABELS, Preset
 from ..session.timefmt import TimeMode
+from ..source.factory import channel_of, is_event_locator
+from ..source.winfile import IS_WINDOWS
 from . import association, profileio, settings, theme
 from .exportdialog import ExportDialog, ExportRun
 from .filterbar import FilterBar
@@ -66,7 +68,7 @@ SWATCH = 10
 
 LOG_SUFFIXES = frozenset({".log", ".txt", ".out", ".err", ".gz", ".jsonl", ".csv", ""})
 """
-What a *directory* drop picks up, and what the open dialog offers first.
+What a *directory* drop picks up. The open dialog offers `DIALOG_SUFFIXES`.
 
 Includes the empty suffix, because `syslog`, `messages` and `dmesg` have no
 extension at all and are exactly the files someone drops a /var/log at.
@@ -83,6 +85,8 @@ def expand(paths: list[Path]) -> list[Path]:
     A directory is a bulk action, where pulling in every README and .json
     sitting beside the logs is noise.
 
+**`.evtx` is deliberately absent, and `DIALOG_SUFFIXES` explains why.**
+
     One level deep only: recursing a log directory tree can mean thousands of
     files, with no way to take it back once they are indexing.
     """
@@ -96,6 +100,23 @@ def expand(paths: list[Path]) -> list[Path]:
         else:
             out.append(p)
     return out
+
+
+DIALOG_SUFFIXES = frozenset(LOG_SUFFIXES | {".evtx"})
+r"""
+What the open dialog offers -- the directory-drop set plus saved Event Logs.
+
+**Why `.evtx` is here and not in `LOG_SUFFIXES`.** A file the reader picked,
+or dropped on its own, is already accepted whatever its extension, so a saved
+Event Log opens today through the factory (SPEC 18.10). What the two sets
+differ on is the *bulk* case, and that is where `.evtx` does not belong: a
+directory scan is a guess, and rendering an Event Log costs 250-300 us an
+event against essentially nothing for a text file (SPEC 18.5). Dropping
+`C:\Windows\System32\winevt\Logs` would be hundreds of channels and
+minutes of work nobody asked for -- the same argument the docstring above
+already makes about pulling in every README, except that this guess cannot be
+taken back cheaply.
+"""
 
 
 def _origin_key(origin) -> str:
@@ -1210,6 +1231,14 @@ class MainWindow(QMainWindow):
         open_act.triggered.connect(self.open_dialog)
         file_menu.addAction(open_act)
 
+        # Windows only, and absent rather than disabled elsewhere: a greyed
+        # entry invites the question of how to enable it, and on Linux there
+        # is no answer (SPEC 18).
+        if IS_WINDOWS:
+            evt_act = QAction("Open &Event Log...", self)
+            evt_act.triggered.connect(self.open_event_log_dialog)
+            file_menu.addAction(evt_act)
+
         close_act = QAction("Close &All", self)
         close_act.triggered.connect(self.close_all)
         file_menu.addAction(close_act)
@@ -1936,11 +1965,32 @@ class MainWindow(QMainWindow):
     def open_dialog(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Open log files", "",
-            "Logs (" + " ".join(f"*{x}" for x in sorted(LOG_SUFFIXES) if x)
+            "Logs (" + " ".join(f"*{x}" for x in sorted(DIALOG_SUFFIXES) if x)
             + ");;All files (*)",
         )
         if paths:
             self.open_paths([Path(p) for p in paths])
+
+    def open_event_log_dialog(self) -> None:
+        """
+        Ask for a channel and open it (SPEC 18.10 item d).
+
+        The locator goes through `open_paths` like any other, which is the
+        point of the `evt:` scheme: the render happens on the worker thread
+        that already exists for indexing, with the progress and the cancel
+        that already exist for it.
+        """
+        from .eventlogdialog import OpenEventLogDialog
+
+        dlg = OpenEventLogDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        locator = dlg.locator()
+        if locator:
+            # `Path` round-trips the string unchanged, and `open_paths` wants
+            # a list of them. `expand` leaves a non-directory alone, so the
+            # locator reaches `add_files` as typed.
+            self.open_paths([Path(locator)])
 
     def open_paths(self, paths: list[Path], *,
                    background: bool | None = None,
@@ -2000,8 +2050,10 @@ class MainWindow(QMainWindow):
 
         self._worker = IndexWorker(files, root=self.session.cache_root,
                                    use_cache=self.session.use_cache,
-                                   formats=formats)
+                                   formats=formats,
+                                   spill_root=self.session.spill_root)
         self._worker.progress.connect(self._indexing_progress)
+        self._worker.records.connect(self._render_progress)
         self._worker.finished.connect(self._indexing_finished)
         thread = start(self._worker, self)
         self._threads.append(thread)
@@ -2013,6 +2065,18 @@ class MainWindow(QMainWindow):
                            status: str) -> None:
         self._progress.setValue(done)
         self._status_msg.setText(f"indexing {name} ({status})")
+
+    def _render_progress(self, locator: str, count: int) -> None:
+        """
+        An Event Log render reporting events so far (SPEC 18.5).
+
+        The bar is left alone deliberately -- it counts *files*, and this is
+        one file's interior. Rewriting it to count events would make a two
+        channel open jump backwards when the second started. The text carries
+        the detail; the bar keeps meaning one thing.
+        """
+        name = channel_of(locator) or Path(locator).name
+        self._status_msg.setText(f"reading {name}... {count:,} events")
 
     def _indexing_finished(self, result) -> None:
         """
@@ -2054,11 +2118,27 @@ class MainWindow(QMainWindow):
         files, self._pending = self._pending, []
         options, self._pending_options = getattr(
             self, "_pending_options", None), None
+        warmed = {f.path for f in result.files
+                  if f.status in ("hit", "append", "miss")}
+        """
+        Locators the warm actually finished, so the open can reuse the work.
+
+        Only meaningful for a source that *renders*: for a text file warming
+        means a sidecar exists and the open is a cache hit either way, but an
+        Event Log would otherwise render a second time on this thread -- the
+        one the warm existed to keep free (`EventLogSource.reuse`).
+        """
         if result.cancelled:
             # Whatever finished before the cancel is in the cache and costs
             # nothing to open, so the files that did get indexed are still
             # opened. Nothing is discarded for having been interrupted.
             done = {f.path for f in result.files}
+            # ...with one exception. A *rendering* source that did not finish
+            # has nothing cached, so opening it would redo on the GUI thread
+            # exactly the minute of work the reader just cancelled. Cancelling
+            # a render means do not do it, not do it again where it freezes.
+            done = {d for d in done
+                    if d in warmed or not is_event_locator(d)}
             # The options are per file and positional, so they are filtered
             # with the files rather than alongside them: a cancel that dropped
             # the third file would otherwise give the fourth file the third's
@@ -2072,7 +2152,8 @@ class MainWindow(QMainWindow):
             if not files:
                 return
 
-        self._finish_open(files, prepared=result, options=options)
+        self._finish_open(files, prepared=result, options=options,
+                          warmed=warmed)
 
         queued, self._queued = self._queued, []
         if queued:
@@ -2137,8 +2218,9 @@ class MainWindow(QMainWindow):
             self._cancel_btn.setEnabled(False)
 
     def _finish_open(self, files: list[Path], prepared=None,
-                     options: list | None = None) -> None:
-        result = self.session.add_files(files, options)
+                     options: list | None = None,
+                     warmed: set[str] | None = None) -> None:
+        result = self.session.add_files(files, options, warmed=warmed)
         # A file opened while following is on is followed from the start.
         # `sync` is idempotent, so calling it unconditionally is cheaper to
         # reason about than deciding here whether it is needed.

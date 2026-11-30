@@ -47,6 +47,20 @@ SAMPLE_LINES = 300
 MIN_MATCH_RATE = 0.25
 """FR-19 / SPEC 4.3 step 8: below this, declare no format rather than guess."""
 
+INDENT_BYTES = (0x20, 0x09)
+"""Space and tab: the leading bytes that mark a line as a continuation."""
+
+MIN_ELIGIBLE_LINES = 24
+"""
+How many entry-opening lines must survive before continuation filtering is
+trusted (`entry_candidate_lines`).
+
+Below this there is not enough left to vote with, and the likelier explanation
+is a format that indents *every* line -- fixed-width columns with leading
+padding, for instance -- where indentation carries no information at all. The
+filter then stands aside rather than shrinking the sample to a handful.
+"""
+
 LEADING_SLACK = 64
 """
 How far into a line a `line_anchored` format's timestamp may start.
@@ -91,7 +105,17 @@ class Candidate:
         # Match rate first: a format that actually fits the file beats a more
         # specific one that fits a quarter of it. Specificity only breaks ties,
         # which is where logmerger's declaration order used to decide.
-        return (round(self.rate, 3), self.fmt.specificity)
+        # **Rounded to 1%, not 0.1%** -- a match rate measured on a 300-line
+        # sample has a standard error of a couple of per cent, so a 0.3%
+        # difference between two candidates is noise, and ranking on it reads
+        # the sample rather than the file. Backlog item 16 found this the
+        # expensive way: on a real Event Log channel `strace_hms` beat
+        # `iso_t_dot_z` 0.7833 to 0.78, purely because it is unanchored and
+        # so also matched clock times inside message text. It is *dateless*,
+        # so `infer_date` would then have stamped a channel spanning months
+        # with the file's mtime -- one day, silently. At 1% the two tie and
+        # specificity decides, which is what `specificity` exists for.
+        return (round(self.rate, 2), self.fmt.specificity)
 
 
 @dataclass
@@ -104,6 +128,8 @@ class Detection:
     match_rate: float = 0.0
     sampled: int = 0
     severity_offset: int | None = None
+    continuation_lines: int = 0
+    """Lines kept out of the vote as continuations -- `entry_candidate_lines`."""
     confidence: float = 0.0
     notes: list[str] = field(default_factory=list)
     runners_up: list[tuple[str, float]] = field(default_factory=list)
@@ -140,6 +166,61 @@ def sample_indices(n: int, limit: int = SAMPLE_LINES) -> np.ndarray:
     if n <= limit:
         return np.arange(n, dtype=np.int64)
     return np.unique(np.linspace(0, n - 1, limit).astype(np.int64))
+
+
+# ---------------------------------------------------------------------------
+def entry_candidate_lines(
+    buf: np.ndarray, starts: np.ndarray, lens: np.ndarray
+) -> np.ndarray:
+    """
+    The lines that could *open* an entry, which are the only ones worth voting.
+
+    **Backlog item 16.** Detection used to score candidates over every sampled
+    physical line, and `MIN_MATCH_RATE` is a share of that count -- so a log
+    whose entries carry several lines of their own starves every candidate and
+    detects nothing at all. Measured before this existed: a Windows Event Log
+    Application channel of 400 events over 6908 physical lines put the best
+    candidate at 5%, below the 25% floor, and indexed to **zero entries**. The
+    cliff was four continuation lines an entry -- at three, 200 of 200 entries
+    indexed; at four, none did -- and `force_format` could not override it,
+    because FR-13 narrows the catalogue and leaves the floor in place.
+
+    The corpus that exposes it is not exotic: a Java or .NET stack trace, a
+    Python traceback, an MSI log, a pretty-printed payload. Each is ordinary in
+    the logs this application exists to read.
+
+    **The test is structural and positive: a line beginning with a space or a
+    tab, or an empty one.** Deliberately *not* "a line no candidate matched",
+    which is the tempting version and is circular -- it would lift every
+    candidate's rate to 100% and leave the floor unable to reject anything,
+    including a file of genuine noise. Indentation is a property of the text,
+    decided once, before any format is considered.
+
+    Three consequences, which are what make this safe:
+
+    * A format whose own lines are indented is **not** penalised. If too few
+      unindented lines remain (`MIN_ELIGIBLE_LINES`) the filter stands aside
+      and the previous behaviour applies, so leading padding costs nothing.
+    * An *unindented* line that no candidate explains still counts against the
+      rate, so a file of junk still fails the floor -- which is the whole point
+      of FR-19's "I do not know" answer.
+    * This changes **sampling**, not scoring. The scan, the rank, the floor,
+      layout synthesis and its oracle cross-check are all handed line indices
+      and are untouched.
+    """
+    n = int(starts.size)
+    if n == 0:
+        return np.empty(0, dtype=np.int64)
+
+    first = buf[starts]
+    opens = lens > 0
+    for b in INDENT_BYTES:
+        opens &= first != np.uint8(b)
+    eligible = np.flatnonzero(opens)
+
+    if eligible.size < MIN_ELIGIBLE_LINES:
+        return np.arange(n, dtype=np.int64)
+    return eligible
 
 
 # ---------------------------------------------------------------------------
@@ -400,8 +481,16 @@ def detect(
         det.notes.append("empty source")
         return det
 
-    idx = sample_indices(int(starts.size), sample)
+    # Vote with the lines that could open an entry, not every physical line.
+    opening = entry_candidate_lines(buf, starts, lens)
+    idx = opening[sample_indices(int(opening.size), sample)]
     det.sampled = int(idx.size)
+    if opening.size < starts.size:
+        det.continuation_lines = int(starts.size - opening.size)
+        det.notes.append(
+            f"{det.continuation_lines} of {starts.size} lines are continuations"
+            " and were excluded from the vote"
+        )
 
     scored: list[tuple[Candidate, list[re.Match[bytes]], list[int], re.Pattern[bytes]]] = []
     for fmt in formats:

@@ -341,7 +341,7 @@ otherwise first in 1.1.
 feature owed. SSH did not fit and is **cut to 1.1** — the seams exist (the `ssh`
 extra is declared, and the profile reader reports an SSH source rather than
 dropping it) but it is a whole source implementation plus credential-vault work.
-**Nothing now stands between here and tagging v1.0.** NFR-12 was settled by
+**v1.0 shipped on 2026-11-26.** NFR-12 was settled by
 measurement — decomposed, then split into a warm budget that is met and a cold
 figure that is recorded, with Nuitka declined on the evidence. The other open
 item, a code-signing certificate, is **deferred to 1.1**: it is a purchase
@@ -357,6 +357,17 @@ because FR-45's time filter and FR-48's timeline drag already cover it.*
 Live channels via the Event Log query API, saved `.evtx` files, a channel picker,
 rendering of structured event payloads, follow via channel subscription. Plus the
 remaining **S** requirements.
+
+*Standing 2026-11-29: in progress and four of five milestones in. Saved
+`.evtx` files and live channels both open, from the GUI and from a profile, and
+a channel **follows** with a durable local spill and a resume bookmark. What
+remains is the **channel picker** (M10d) and **structured payloads** (M10e), so a
+channel is currently typed by name rather than chosen from a list. The one
+thing that reshaped the design is a cost: an event's description is not stored
+in the log but assembled from the publisher's message template, at 250-300 us
+an event, so a channel is read through a time and severity prefilter by default
+and rendered once into a file the ordinary indexer serves. Remote channels are
+cut (backlog item 14).*
 
 **Phase 3 — live network sources**
 syslog UDP/TCP listener with a spill-to-disk ring buffer. Possibly Windows Event
@@ -375,7 +386,7 @@ Forwarding. **C** requirements as justified.
 | Q5 | For CSV and JSONL, should non-timestamp fields become real view columns, or stay as text in the message column? | **Raw text in the message column.** No field extraction in v1; horizontal scrolling carries the readability cost. | D17, FR-36a |
 | Q6 | SSH auth — keys and agent only, or also password? | **Password and key file**, plus agent. Secrets never stored in the profile. | D14, FR-7a, NFR-26 |
 | Q7 | Is `app.log.1` a rotated predecessor of `app.log`, or an independent source? | **Separate files**, independent sources, no grouping concept. | D16, SPEC §7.2 |
-| Q8 | Is a sidecar index cache in `%LOCALAPPDATA%` acceptable, with its disk cost? | **Yes.** ~21 bytes per entry, LRU-capped at 10GB by default, clearable from the UI. | NFR-22, SPEC §5.4 |
+| Q8 | Is a sidecar index cache in `%LOCALAPPDATA%` acceptable, with its disk cost? | **Yes.** ~21 bytes per entry, LRU-capped at 10GB by default, clearable from the UI. **Corrected 2026-11-29:** the cap was promised here and in SPEC §5.4 from the start, but nothing called the sweep until backlog item 13(a) shipped with M10c -- so for nine milestones only an explicit *Clear Index Cache* ever deleted anything. Doing it also found that this answer is about one of **two** caches: spills (decompressed archives, rendered Event Logs) live in a separate directory with its own 8 GiB cap, and are swept by tier rather than purely by LRU, because evicting a live channel's spill destroys records Windows has already overwritten. | NFR-22, SPEC §5.4, SPEC §18.3 |
 | Q9 | What licence? | **MIT, with attribution** to logmerger in a `NOTICE`; PySide6 kept LGPL-compliant. | D15, NFR-25 |
 | Q10 | Must v1 read an exclusively-locked file? | **Try as hard as possible.** Escalation ladder, honest reporting when it fails. | FR-4a, R9, SPEC §7.1.1 |
 
@@ -396,11 +407,11 @@ requirements above. New questions arising during the build are recorded as ADRs
 | R4 | ~~Timestamp auto-detection silently picks a wrong format and mis-orders a file~~ | **RETIRED at M1** | Mitigated four ways, all implemented and tested. (1) **The engine cross-checks itself**: detection synthesises a vectorised layout and then proves it against an independently written per-line regex oracle on the same sample, discarding it on any disagreement (SPEC §4.3 step 6b) — so a silently-wrong fast path cannot ship even for a format nobody wrote a test for. (2) **Ground truth**: all 15 catalogue formats index with `wall_us`, `line_no` and `byte_off` equal to the generator's independently computed manifest. (3) **Rollover inference anchors at the tail** and guards against small backward jumps, fixing logmerger's New Year bug and refusing to read out-of-order logging as a rollover (SPEC §4.5). (4) Detection samples ~300 spread lines, ranks by explicit specificity, enforces a 25% match-rate floor, and reports confidence for FR-19 override. One irreducible ambiguity is documented rather than hidden: an opaque 10-digit id inside the epoch window is indistinguishable from an epoch timestamp; any format carrying a real date outranks it, and the user can override. |
 | R5 | Follow-mode correctness on Windows rotation is fiddly — handles, rename-while-open, antivirus interference | Medium | A dedicated rotation test matrix with a rotation-simulator harness; file identity by file-id + size + head checksum, never path alone. |
 | R6 | A single-exe bundle of PySide6 is large (~150MB+) and slow to start, breaking NFR-12 and NFR-19 | **MATERIALISED at M9, in part** | The size estimate was right (139 MB after pruning, 159 MB before) and **the start-time half came true**: 2606–2924 ms cold against NFR-12's 2000 ms, though warm is 823 ms and well inside it. The planned mitigations were done and were not enough. Pruning worked but is close to exhausted — 20 MB and 389 ms, each DLL verified by deleting it and launching, and what remains is Qt itself, numpy's BLAS and the software GL fallback, none of which can go. That question — the one this risk named, **Nuitka or a documented miss** — was then settled by decomposing the start: Qt and numpy are 458 ms warm and immovable, LogWeave's own share is 308 ms of which 19.6 ms is deferrable, and Nuitka compiles only that 308 ms against a 600–1500 ms gap. So **Nuitka was declined and NFR-12 was split into a warm budget and a recorded cold figure.** The risk's own premise is the part that proved wrong: it assumed slow start was a packaging problem, and it is a consequence of linking Qt and numpy at all. NFR-19's other half resolved differently from the risk's premise — the bundle is deliberately **one folder, not one file**, because NFR-25's LGPL terms need Qt's libraries replaceable and a one-file build unpacks them to a temporary directory. Start time is still not measured in CI; it is measured by `tools/bench_start.py` on demand, which is the gap worth closing next against this risk. |
-| R7 | Scope creep from Event Log / syslog pulls Phase 1 out of shape | Medium | D3 and D6 hold them behind the `LogSource` interface; no Phase 1 work beyond that interface. |
+| R7 | Scope creep from Event Log / syslog pulls Phase 1 out of shape | **LARGELY RETIRED at M10c** | D3 and D6 held. Phase 1 shipped with no Event Log work beyond the `LogSource` interface, and phase 2 then needed **no new index path, no new paint path and no change to the merge**: a channel renders to a local text file that the existing `FileSource` and indexer serve unchanged, and `FollowEngine` follows it because a spill that grew is just a file that grew. The interface did have to widen three times, each small and each in the base class rather than at a call site: `declared_format`, `index_path()` and a `ChangeKind.GAPPED` member. What the risk did not anticipate is the reverse direction -- phase 2 found **two defects in shipped v1.0 code** (backlog items 15 and 16), because it was the first thing to feed the engine a corpus the generator does not produce. |
 | R8 | Out-of-order and rollover edge cases in timestamp inference cause subtle wrong ordering | Medium | Port and extend logmerger's out-of-order test corpus; property-based tests on generated logs with known ground-truth order. |
 | R9 | The locked-file ladder (FR-4a) cannot always win — backup semantics needs `SeBackupPrivilege` and a VSS snapshot needs administrator rights, so a non-admin user may still be blocked | Medium | Attempt every rung and report exactly which failed and why, with a one-line explanation of what elevation would buy. Never present a partial read as complete. Set expectations in the docs: this is best-effort by nature. |
 | R10 | Line-number attribution (FR-46a) is wrong if an index is stale or a file was rewritten rather than appended | Medium | Line numbers come from the same index generation as the entry; a truncation or identity change starts a new generation (SPEC §7.2) and copy output marks rows from a superseded generation. |
 
 ---
 
-*Companion document: `docs/SPEC.md` — technical specification.*
+*Companions: `SPEC.md` (technical specification), `BACKLOG.md` (the ordered plan of record), `JOURNAL.md` (what each milestone found), `PERFORMANCE.md` (numbers at scale).*

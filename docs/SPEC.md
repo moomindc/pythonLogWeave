@@ -326,11 +326,53 @@ float seconds · Python `http.server`.
 
 1. Read the first 256KB, plus 64KB at 50% and 64KB at the tail.
 2. Split into lines, discard the first and last (possibly partial).
+2b. **Keep only the lines that could *open* an entry: drop any line beginning
+   with a space or a tab, and any empty one.** Steps 3 and 8 measure a *share
+   of sampled lines*, so without this a log whose entries carry their own
+   lines starves every candidate. **Corrected on 2026-11-29, having shipped
+   broken in v1.0** -- backlog item 16. The cliff was at four continuation
+   lines an entry: at three, 200 of 200 entries indexed; at four, *none* did,
+   and FR-13's override could not rescue it because forcing a format narrows
+   the catalogue and leaves step 8's floor in place. The exposed corpus is
+   mainstream -- a Java or .NET stack trace, a Python traceback, an MSI log,
+   a pretty-printed payload -- and a Windows Event Log channel (§18.2) is
+   simply the first source verbose enough to make it unmissable.
+
+   Three properties make it safe, and they are the design rather than
+   details of it. The test is **structural and positive** -- indentation,
+   decided once from the text before any format is considered -- and
+   emphatically *not* "a line no candidate matched", which is the tempting
+   version and is circular: it would lift every candidate to 100% and leave
+   step 8 unable to reject anything, including a file with no timestamps in
+   it. An **unindented** unexplained line therefore still counts against the
+   rate, so FR-19 can still answer "I do not know". And when too few
+   unindented lines survive to vote with (`MIN_ELIGIBLE_LINES`, 24) the
+   filter **stands aside**, because the likelier reading is a format that
+   indents every line -- fixed-width columns with leading padding -- where
+   indentation carries no information. Measured cost: **24 us** on a 3000-line
+   head chunk, once per file.
+
+   The generalisation is worth more than the fix: **a correctness rule
+   expressed as a ratio over physical lines is fragile in exact proportion to
+   how much text an entry carries.** Nothing warned of it because the corpus
+   generator's multi-line scenario stays under four lines, so eight green
+   milestones passed over it.
 3. For each candidate format, run its regex against each sampled line; record
    match count and, for matches, the byte offset and length of the timestamp.
 4. Reject any candidate whose matches produce timestamps outside
    `[1990-01-01, now + 1 year]` — this kills most spurious numeric matches.
 5. Rank by match rate, then specificity, then "anchored at offset 0" (preferred).
+   **Match rate is rounded to 1% for this comparison, not 0.1%** -- also
+   backlog item 16, and independent of 2b. A rate measured over ~300 sampled
+   lines has a standard error of a couple of per cent, so ranking on a finer
+   margin reads the sample rather than the file. Found on a real Event Log
+   channel, where `strace_hms` beat `iso_t_dot_z` **0.7833 to 0.78** purely
+   because it is unanchored and also matched clock times inside message text
+   -- and `strace_hms` is *dateless*, so step 4's `infer_date` then stamped a
+   channel spanning months with the file's mtime. One day, silently, which is
+   risk R4 in its purest form: it parses, it is plausible, and it mis-orders
+   the whole file. At 1% the two tie and `specificity` decides, which is what
+   that field exists for.
 6. **Synthesise a layout** by measuring, across the sampled matches, the offset
    and width of every named group. A format's regex says what *may* appear; the
    file says what *does*. `\d{1,9}` fractional digits means the field width is
@@ -3250,7 +3292,7 @@ logmerger's own test fixtures (`tests/log1_ooo_*.txt`, `log0_no_timestamps.txt`,
 | Follow (M6) | **Nothing sleeps.** `tests/unit/test_follow.py` owns a `Poller` with an hour-long interval and steps it with `poll_once`, then calls `apply` by hand, so every assertion is about what the engine did rather than about whether an interval had elapsed. `MainWindow` takes the poller as a constructor argument so the GUI tests do the same. The standard of correctness throughout is **a cold session over the same bytes**: a file that was tailed and a file opened afterwards must give identical rows, line numbers and histograms, because anything less means the log you read depends on when you opened it. `tools/rotate_sim.py` was not needed — `tools/make_test_logs.py --tail` is the hands-on writer, and the automated matrix drives the file operations directly |
 | Rotation matrix | Rename-create, delete-recreate, copy-truncate, each asserted to leave a session reachable by opening the files that now exist; plus the two NFR-20 directions — that a rotating writer *can* rename, delete and truncate-reopen a file we are following, and that `MoveFileEx`-replace over an open path is refused by Windows for a plain `open(path, "rb")` exactly as it is for us. Still to come: a writer holding an exclusive lock, antivirus-induced sharing violations |
 | Performance | §14, in CI, with regression gates. **A harness states its own sensitivity, added at M9.** `tools/bench.py --gate` runs per push; `tools/bench_ui.py` needs a real window (the offscreen platform has no font database, so its text timings are a fallback renderer's and optimistic by ~2x) and is therefore run by hand, which makes its blind spots load-bearing. Both of §14.1i's defects were invisible to a green suite *and* a green benchmark, and the second one -- `Session.rows` masking whole arrays, so the cost of a frame scaled with the entries in a source -- was 2.5 ms of a 48-row repaint at the bench's then-default 20,000 entries and 389 ms at 2.5 M. The default is now 500,000, where the same defect is 1.0-1.6 ms a row against a ~180 us baseline, and **every run ends by naming what it could not have seen**: a number with no statement of its sensitivity reads as a clean bill of health, which is how eight milestones passed over it. The corresponding rule for a *test* is §14.1i's: assert the shape of the access, not its duration (`tests/unit/test_rowcost.py`) -- a timing test sensitive enough to catch this would have to be slow, and a fast one flaky |
-| Harness reproducibility | Every figure in §14 must be regenerable by a committed command. Added at M9, because one was not: the large-set measurements (§14.1i) came from an uncommitted throwaway script, which made the measurement that found the worst defect the one measurement nobody could re-run. `tools/gen_corpus.py --perf-files` and `--perf-no-single` close it, and the exact invocation is in that tool's docstring and beside the figures in `README.md` |
+| Harness reproducibility | Every figure in §14 must be regenerable by a committed command. Added at M9, because one was not: the large-set measurements (§14.1i) came from an uncommitted throwaway script, which made the measurement that found the worst defect the one measurement nobody could re-run. `tools/gen_corpus.py --perf-files` and `--perf-no-single` close it, and the exact invocation is in that tool's docstring and beside the figures in `docs/PERFORMANCE.md` |
 | GUI | Plain `pytest` with a module-scoped `QApplication` fixture, on the offscreen platform, covering the view's row arithmetic, damage regions, selection, keyboard navigation, copy, and drag-and-drop. `pytest-qt` is not used — nothing here needs to wait on a signal or pump an event loop, so it would be a dependency for the sake of it. The strips (M5) are checked on their **exact pixels** instead of by screenshot comparison, which is possible because `session.overview` renders them into an RGBA buffer with NumPy and the widget only blits it: a wrong colour or a missing error mark fails with a pixel coordinate rather than a similarity score, and it runs in the engine job with no Qt at all. Five cautions, all learned the hard way. (1) The offscreen platform has **no fonts**, so it cannot measure text (§14.1b) — and it therefore cannot see a *wrong* font either, which is how the §9.1 painter defect survived a green suite; defects of that kind are asserted by spying on the painter, which works on any backend. (2) A `QDropEvent` holds a **non-owning** pointer to its `QMimeData` — letting that fall out of scope in a test is an access violation that takes the interpreter down rather than an exception. (3) `QSettings` must be redirected to a temporary file per test, or the suite reads and writes the real user's preferences (§12.3). (4) A `QThread` parented to a window and destroyed while still running **aborts** the process at interpreter shutdown rather than raising, so the window joins its indexing thread in `closeEvent` and the test fixture joins it too — and at M9 this turned out to be one of three faces of the same rule, now stated in §13: an object a live thread uses must be held until that thread has finished. (5) A modal dialog runs its own event loop and returns only when a human clicks, so a test that reaches one leaves the suite *hanging* rather than failing -- which is why `tests/ui/conftest.py` answers `QFileDialog` and `QColorDialog` for every GUI test, cancelling unless the test says what was picked. M8 found the invariant broken by a save path that falls through to Save As. (6) **The Windows clipboard cannot be made deterministic from inside a test, and at M9 the tests stopped trying.** `tests/ui/conftest.py` installs a `FakeClipboard` on `QGuiApplication` — which `QApplication` inherits from, so production writes and test reads see one object — autouse and one per test. Three mechanisms defeated every attempt to use the real one: a write takes ownership and a second write re-takes it, *posting* this process a `WM_DESTROYCLIPBOARD` that Qt answers by releasing what it holds; **destroying a window that owns the clipboard empties it the same way**, and `deleteLater` only posts that destruction, so a window one test dropped is destroyed inside a later one; and Qt publishes the clipboard by *delayed rendering*, so a read can arrive while ownership is still settling. Four fixes were tried. Pumping before the write is correct and insufficient. Pumping harder cannot work at all, because once the destroy message has fired the data is **gone**. Retrying the copy behind a real 30 ms event loop was *worse*: turning a real loop delivers the posted window destructions of the second mechanism, so it emptied the clipboard it was filling — it passed alone and failed four tests in the full suite, and took the suite from 93 s to 208 s. Nothing is lost by the fake: every copy in the application goes through one line, `QGuiApplication.clipboard().setText` in `mergedview.copy_as`, so the selection, the formatter, the preset and the columns are all still under test, and only Qt's own plumbing — the flaky part — is not. The generalisation is worth more than the fix: **a system-wide, ownership-based, asynchronously-rendered resource is not testable in place; replace it.** A related trap: one of these assertions was a *negative* one, which an empty clipboard satisfies silently — a negative assertion about a clipboard needs a non-empty check first. (7) **A method cannot be stubbed on a Shiboken type.** On instance lookup Shiboken resolves the C++ method before the type's own Python dict, so `setattr(QMenu, "exec", spy)` is *accepted* -- `QMenu.exec is spy` is then True -- and `menu.exec(...)` still calls the real modal one. Stubbing a *Python* subclass works, which is why `TimeOffsetDialog.exec` can be answered and `QMenu.exec` cannot, and the two look identical at the call site. Found by the M8a skew tests, where three of them asserted on a menu that was therefore never recorded and reported "right-clicking a source showed no menu" -- a message that is true of the test and false of the application. The fix is to assert where the menu is *built*: `MainWindow.source_menu_for` returns it without showing it, and `_source_menu` stays a two-line slot. A guard of the shape "nothing was shown" is worthless here, because a menu that is never built is also never shown -- the one such test in that file passed throughout |
 
 CI runs every non-GUI test on both Windows and Linux from the first commit (NFR-18).
@@ -3489,7 +3531,8 @@ presentation one:
   detail: configuration \??\C:\Users\Dan\ntuser.dat
 ```
 
-Four properties, each one earning its place:
+Five properties, each one earning its place. **Rules 2 and 5 were corrected
+on 2026-11-29 by stage A, which is what stage A is for** -- see §18.11.
 
 1. **The leading timestamp is the ISO family with a `T` separator, microsecond
    fraction and `Z`.** `index.layouts._iso_family()` already synthesises exactly
@@ -3504,6 +3547,13 @@ Four properties, each one earning its place:
    because detection anchors at line start. An event description that itself
    contains a line beginning with a date is therefore harmless, which it would
    not be under any scheme that relied on the description not doing so.
+   **Corrected: this settles parsing and does nothing for detection.** §4.3
+   scores candidate formats over sampled *physical lines* and has no concept of
+   a continuation, so a channel whose descriptions run to several lines pushes
+   the match rate below `detect.MIN_MATCH_RATE` and detects **no format at
+   all** -- measured at 5% on a real Application channel, 400 events over 6908
+   lines. Indentation is still right, and still necessary; it is simply not
+   sufficient, which is what rule 5 now carries.
 3. **The severity word is written into the line.** The level is known exactly
    from the record, so writing a word for the text classifier to re-derive looks
    like throwing certainty away. It is the right trade anyway: it keeps one
@@ -3516,6 +3566,16 @@ Four properties, each one earning its place:
    than sniffed: `EncodingInfo` is constructed, §3.3's detection is skipped, and
    `data_start()` is 0. One fewer thing that can be wrong about a file nobody
    else writes.
+5. **The timestamp format is declared too, for the same reason.** The spill
+   writer knows it emitted `iso_t_dot_z`, so it says so -- `force_format` on
+   `open_index` (FR-13), carried on `OpenOptions.ts_format`. Detection on this
+   file is not merely unnecessary, it is **actively wrong**: measured on a real
+   System channel, `strace_hms` outranks `iso_t_dot_z` by 0.3% of sampled lines
+   (0.7833 against 0.78) because it is unanchored and also matches times inside
+   description text -- and it is *dateless*, so `infer_date` stamps every entry
+   with the file's mtime and the whole channel collapses onto one day. A source
+   that knows its own format and lets it be detected is choosing a coin toss
+   over a fact.
 
 **Levels map as follows.** Windows has six, `index.severity.Severity` has eight:
 
@@ -3556,15 +3616,48 @@ unachievable* for files, because when bytes are overwritten the history is gone.
 Here it is achievable. The spill is append-only and **we own it**, so it retains
 records the channel itself has discarded. Making the spill durable -- keyed on
 channel path plus prefilter (§18.7) plus render-format version, carrying the
-resume bookmark (§18.5) in a header -- means a week of following the Security
-channel leaves a week of history on disk, where Windows kept perhaps a day. A
+resume bookmark (§18.6) -- means a week of following the Security channel
+leaves a week of history on disk, where Windows kept perhaps a day. A
 session-scoped spill would discard that at every exit.
+
+**Corrected at M10c: the bookmark is a neighbouring file, not a header.** This
+section said the spill would carry its resume point "in a header", and that
+cannot work. The spill's entire value is being an ordinary log file that the
+existing `FileSource` and indexer serve **unchanged** -- so a header is either a
+line detection has to be taught to skip or an entry the reader sees. It lives at
+`<spill>.bookmark`, which costs one `stat` and changes nothing about the format.
+`source/spillcache.py` deletes the two as one unit, because a bookmark whose
+spill has been evicted is worse than neither: the next open would resume from it
+and present a file that looks continuous with a week missing from the middle.
+
+**M10a's measurement made this load-bearing rather than merely nice.** A
+description costs 250-300 us (§18.5), so a large channel's first import runs to
+minutes. Because the spill is durable that is paid **once per channel**, and
+every later open reads the cache -- the difference between a one-time import
+behind a progress bar and a two-minute wait on every open.
 
 **This makes backlog item 13 load-bearing rather than tidy.** A durable,
 monotonically growing spill with no user-visible path is precisely the thing a
 10 GiB LRU cap exists to bound, and `sidecar.sweep()` is currently called by
 nothing but its own tests. **Item 13 is a prerequisite of this section, not a
 neighbour of it**, and is re-ordered accordingly in `docs/BACKLOG.md`.
+
+**And item 13 turned out not to be enough, in two ways (M10c).** First,
+`sidecar.sweep` globs `*.lwi` in the *sidecar* directory; spills live in the
+**cache** directory beside the decompressed archives, and nothing had ever
+deleted from it -- measured at 29 files and 21.2 MB on the development machine
+before `spillcache.py` existed, every byte permanent. Item 13's measurement was
+of sidecars and simply did not see this.
+
+Second, and more interesting: **a plain LRU cap is the wrong policy here.** This
+section's own argument is that a channel spill holds records the channel has
+overwritten -- so evicting one destroys log history, while evicting a sidecar or
+a decompressed archive costs only the time to rebuild it. LRU alone would treat
+them identically, by the same clock. Eviction is therefore tiered: abandoned
+`.part` renders first, then anything rebuildable, then channel spills as a last
+resort and LRU among themselves. The cap that bounds the spill cache is its own
+(8 GiB) rather than a share of the sidecars' 10 GiB, so a day of benchmarking
+text logs cannot evict a week of Security-channel records.
 
 ### 18.4 Reading: `wevtapi.dll` through `ctypes`
 
@@ -3603,43 +3696,113 @@ and the prototype surface above is small and stable.
   the M10a scaffold**, because it can produce a real spill file today and prove
   the §18.2 line shape against the existing indexer before any `ctypes` exists.
 
+**Corrected after M10a: the render context is not the faster route, and it does
+not matter.** This section implied that a system render context beats rendering
+XML and reading the fields back out. Measured like for like -- both including
+field extraction -- XML was *cheaper* on one channel (45.2 us against 56.6) and
+a tie on the other (48.6 against 49.8). The claim was wrong. It is also
+**irrelevant**, which is the more useful half: §18.5 measures a description at
+246-308 us, so the whole spread between these two routes is 4% of the budget,
+and choosing between them would be optimising the wrong term. The render
+context stays primary on robustness grounds rather than speed -- the positional
+`EVT_SYSTEM_PROPERTY_ID` indices are a documented contract where XML attribute
+order and namespace spelling are not -- and `XmlRender` stays, because §18.5's
+degradation path needs the structured fields anyway.
+
 **Import must be lazy and platform-guarded.** NFR-18 forbids structurally
 blocking Linux and macOS, and §14's NFR-12 decomposition showed only 19.6 ms of
 LogWeave's own start-up is deferrable -- so `wevtapi` is loaded on first use by
-an event source, not at module import. A session with no event sources must not
+an event source, not at module import. **As built**, `wevtapi.py` follows
+`winfile.py`'s convention -- a module-level `IS_WINDOWS` guard around the
+`WinDLL` load and the prototypes -- which satisfies this, because nothing
+imports that module unless an event source is opened, and it avoids inventing a
+second convention for the same problem. A session with no event sources must not
 pay for this, and the engine must still *import* on Linux.
 
-### 18.5 The unknown that decides everything: `EvtFormatMessage`
+### 18.5 What a description costs -- measured, M10a
 
-**This is the one term nobody can presently put a number on, and M10a exists to
-measure it before the rest is designed.**
+**Measured 2026-11-29 by `tools/bench_evt.py`. This section previously said
+nobody had a number and refused to specify a strategy until someone did; the
+number is now here and it changed the design.**
 
-What is stored in an event record is an event ID and the variable insertion
-strings. The sentence a user recognises --
+What is stored in an event record is an event id and the variable insertion
+strings. The sentence a user recognises -- *"The Service Control Manager
+started the Print Spooler service"* -- is a template in a message resource
+belonging to the publisher, which `EvtFormatMessage` loads and fills. Event
+Viewer does this at display time; §18.2 forces us to do it at **ingest**,
+because the index stores byte offsets into the spill and the text has to exist
+before it can be indexed.
 
-> The Service Control Manager started the Print Spooler service.
+Two channels, medians of alternating rounds, 3000 events each:
 
--- is a *template* in a message resource belonging to the publisher, which
-`EvtFormatMessage` loads and fills. Event Viewer does this at display time; we
-must do it at ingest (§18.2). So the feature's throughput is the cost of
-`EvtOpenPublisherMetadata` once per provider -- cacheable, and a channel has
-tens of distinct providers, not thousands -- plus `EvtFormatMessage` once per
-event, which is not cacheable and loads from a resource DLL.
+| | System | Application |
+|---|---|---|
+| A `EvtRender` system context + field extraction | 56.6 us | 49.8 us |
+| B A + `EvtFormatMessage` | 303.1 us | 358.0 us |
+| **the description alone** | **246.5 us** | **308.1 us** |
+| field extraction alone (Python, not the API) | 7.1 us | 14.6 us |
+| distinct providers | 24 | 34 |
+| **missing templates** | **0%** | **3.0%** |
 
-**M10a measures exactly two numbers**: events per second rendered with
-`EvtRender` values only, and with `EvtFormatMessage` as well. The ratio decides
-whether descriptions are rendered unconditionally, rendered under a progress
-path, or made a per-source option. **No design here is written past that
-measurement**, which is the mistake §7.4 and §11 both record being made and
-then corrected.
+**A description costs 5 to 7 times everything else put together.** Everything
+else in this feature is noise beside it: 500 000 events is ~25 s without
+descriptions and **~150-180 s with them**.
 
-**It also fails, routinely, and the degradation is part of the feature.** When
-the publisher is uninstalled, or the `.evtx` came off another machine, the
-template is absent -- this is Event Viewer's own *"The description for Event ID
-… cannot be found"*. The spill then carries the structured `EventData` fields
-rendered as `name=value` pairs, which is strictly more useful than the error
-text Event Viewer shows, and the line shape in §18.2 accommodates it without
-change. **A missing template is not an error and must never fail an open.**
+#### Threading does not rescue it, and that is the milestone's real finding
+
+`EvtFormatMessage` is a DLL call, so `ctypes` releases the GIL for its
+duration. M9 made exactly this bet on `np.lexsort` and got **3.3x**, so the
+same bet here looked close to free. It does not pay:
+
+| threads | System | Application |
+|---|---|---|
+| 1 | 1.03x | -- |
+| 2 | **1.33x** | **0.91x** |
+| 4 | 1.19x | -- |
+| 8 | 1.07x | -- |
+
+Peak 1.33x on one channel, *below* 1.0x on the other, and falling away past
+two threads on both. `EvtFormatMessage` is contended inside the Event Log
+service or the resource loader, and releasing the GIL buys nothing when the
+lock is on the other side of the call. **The GIL was never the constraint, so
+M9's precedent did not transfer** -- and the generalisation is worth keeping:
+*releasing the GIL is necessary for a thread to help, not sufficient.*
+
+**The first version of that measurement was wrong and said 0.52x.** It
+submitted one pool task per event, and at ~250 us of work per task the
+dispatch cost was the same order as the thing being measured -- which showed
+up as *0.72x on a single worker thread*, slower than no pool at all. A
+single-thread control is what caught it; without one, "threading makes it
+worse" would have gone into this document as a fact. Per-batch dispatch
+measures 1.03x at one thread, and the numbers above are from that harness.
+
+#### What follows for the design
+
+1. **§18.7's prefilter is promoted from mitigation to mechanism.** Rendering
+   500 000 descriptions interactively is not possible, so the open path must
+   be *bounded by default* -- a time window and a minimum level, evaluated by
+   Windows before the records reach us. At 250-300 us an event, 10 000 events
+   is ~3 s and 50 000 is ~15 s: a progress bar, not a hang. This is no longer
+   an option in a dialog; it is how the feature is affordable at all.
+2. **§18.3's durable spill carries more weight than it did.** The cost is paid
+   **once per channel**, not once per open: the spill persists, carries its
+   bookmark, and is re-read from cache on every later open. A one-time
+   two-minute import with progress is defensible where a two-minute wait on
+   every open would not be, so the durable spill has gone from a nice property
+   to the thing that makes a large channel usable twice.
+3. **Descriptions stay on, with a per-source switch off.** They are what makes
+   an event readable, and strategy A exists for the reader who wants 500 000
+   rows in 25 s and can live with structured fields. Ingest is already off the
+   UI thread (§18.6), so the cost is latency to first rows, never a stalled
+   frame.
+4. **A missing template is 3% of a real channel, so the degradation path is
+   ordinary rather than exceptional** and gets built at M10b, not deferred.
+   `MISSING_MESSAGE_ERRORS` and `PARTIAL_MESSAGE_ERRORS` are kept apart
+   deliberately: an unresolved *insert* means the template rendered and one
+   substitution failed, which still says what happened and is kept, where a
+   missing *template* means the structured fields are all there is. Event
+   Viewer shows its own error text in both cases, which is the wrong call for
+   a log reader.
 
 ### 18.6 Follow: a pull subscription, and what it gives that files cannot
 
@@ -3690,11 +3853,17 @@ Most channels are capped at tens of megabytes, so a full drain is bounded and
 small. The stress case is a domain controller's Security channel at a 1 GB cap,
 or a Forwarded Events channel.
 
-**The mitigation is an XPath prefilter passed to `EvtQuery`, so Windows filters
+**This is the mechanism, not a mitigation -- see §18.5.** At 250-300 us a
+description, a full drain of a large channel runs to minutes, so the open path
+is bounded by default and that bound is what makes the feature affordable.
+
+**The prefilter is an XPath expression passed to `EvtQuery`, so Windows filters
 before the data reaches us** -- a time window and a minimum level, e.g.
 `*[System[TimeCreated[timediff(@SystemTime) <= 86400000]]]` for the last 24
 hours. It belongs in the open dialog as "last N hours" and "warning and above",
-defaulted rather than demanded. **The prefilter is part of the cache key**
+**defaulted rather than demanded** -- and defaulted to something bounded,
+because the unbounded default is the one that looks broken. **The prefilter is
+part of the cache key**
 (§18.3): two spills over one channel with different windows are different data.
 
 `EvtOpenChannelEnum` lists the channels, of which a Windows install has
@@ -3735,17 +3904,216 @@ thread, **joins it**, and only then closes handles -- and the window joins the
 source before releasing it, exactly as `closeEvent` already joins the indexing
 thread. Every `EvtClose` happens on the thread that opened the handle.
 
-### 18.10 Milestones
+### 18.10 The open path -- built at M10b
+
+**Added 2026-11-29. §18.1 to §18.9 specify a source and say nothing about what
+constructs one, and nothing does.**
+
+`Session._add_source(src: LogSource, path: Path, ...)` is already the generic
+seam and needs no change -- it takes the interface, not a file. The problem is
+one level up: `Session.add_files` **hardcodes `FileSource`** for every path it
+is given, and it is the only way into the session (`MainWindow` at one call
+site, `follow.py` at another).
+
+**`GzipSource` is the evidence this was never built.** It is implemented,
+documented and unit-tested, and **nothing in the application references it** --
+only its own module and its tests. §18.3's claim that "D12's precedent is exact"
+was therefore half true: the *technique* is a precedent, the *wiring* does not
+exist, and Event Log would be its second customer rather than its first.
+
+**It has a live defect attached.** `ui/mainwindow.py`'s `LOG_SUFFIXES` admits
+`.gz`, so drag-and-drop accepts a gzipped log and `add_files` then opens it
+through `FileSource` as raw bytes -- a window of DEFLATE noise. (`.csv` and
+`.jsonl` are in that set too without dedicated sources, which is defensible:
+D17 displays both verbatim anyway.) Recorded as `docs/BACKLOG.md` item 15.
+
+**What phase 2 needs**, and it is small:
+
+| | Work |
+|---|---|
+| a | A factory -- locator in, `LogSource` out -- dispatching to `FileSource`, `GzipSource` or `EventLogSource`. One function, replacing one hardcoded constructor |
+| b | Separate the **indexable path** from the **display origin** in `_add_source`. Today one argument is both, and it is used for four things: `stat()` for mtime, the sidecar key, the default alias and the default origin. An event source needs the first two to be the *spill* and the last two to be the *channel* |
+| c | A locator that is not a `Path`. `add_files(list[Path])` cannot express `System` or `Security`; a `str` locator with an `evt:` scheme is the cheapest thing that works, and the profile writer (§12.1) already round-trips an SSH origin string that is not a path |
+| d | `File -> Open Event Log...`, a text field at stage B, the §18.7 picker later |
+
+**As built (M10b, 2026-11-29).** `source/factory.py` is (a): one function,
+dispatching on the locator and never on content -- a `.gz` that is not gzipped
+is `GzipSource`'s business to reject, and sniffing here would read every
+dropped file twice and disagree with the source about what it is. (b) is two
+lines in `Session._add_source`: `ipath = src.index_path() or path`, used for
+the mtime and the sidecar key while the alias and origin keep coming from
+`meta`. (c) is the `evt:` scheme. (d) turned out to be **already done**: a
+file the reader drops or picks is accepted whatever its extension, so a saved
+`.evtx` opens through the factory with no UI change at all -- `LOG_SUFFIXES`
+only filters a *directory* drop. What was added is `DIALOG_SUFFIXES`, so the
+open dialog offers `.evtx`, and `.evtx` is **kept out** of the directory set on
+purpose: a directory scan is a guess, and at 250-300 us an event (§18.5) a drop
+of `winevt\Logs` would be hundreds of channels and minutes of work nobody
+asked for. A channel still has no UI entry point; that is §18.7's picker at
+M10d.
+
+**Corrected at M10b' (2026-11-29).** The sentence above originally said that
+`evt:System` worked from a profile today. It did not: `SourceSpec.validate`
+required `PurePath(target).is_absolute()`, so a channel was rejected as
+invalid with a message about absolute paths -- true, and useless, because a
+channel is a *name* and has no absolute form. D10's rule that a profile is
+machine-specific still holds; a channel is more machine-specific than a path,
+not less. `SourceSpec.is_event` now exempts it, and `resolve` returns the
+locator without asking the disk about it.
+
+The original note, which still holds: (a) and (b) are the whole of it, and (a)
+fixes gzip in the same change -- which
+is the argument for doing it before M10b rather than during.
+
+### 18.10a Getting the render off the GUI thread -- M10b'
+
+M10b opened a saved `.evtx` from the GUI and a channel from a script, and
+both froze the window while they did it: `_finish_open` calls
+`session.add_files` **on the GUI thread**, and for an Event Log `open()` *is*
+the render. For a text file that call is an `mmap` and free, which is why the
+arrangement survived v1.0 unexamined. A 21 MB export froze it for 11 s.
+
+**The fix was not a new thread.** SPEC 5.3 already splits this the right way:
+`session.prepare` runs on a worker and guarantees only that a *sidecar*
+exists, after which the GUI thread opens the same path as a cache hit. The
+render belongs on exactly that worker -- and the reason it was not already
+there is that `prepare.warm_one` constructed a `FileSource` by hand. It was
+**the second site the factory should have fixed**, wrong in the same two ways
+`add_files` was: a `.gz` warmed as text built a sidecar describing DEFLATE
+bytes, and an Event Log could not be warmed at all. One import changed both.
+
+Three things did not fall out for free.
+
+**The render must happen once.** A file spill is keyed on path, size and
+mtime, so the GUI-thread open finds the worker's spill and reuses it. A
+*channel* spill is deliberately not reused (§18.3: without M10c's bookmark,
+reuse means never seeing a new event) -- so it would have rendered a second
+time, on the one thread the warm existed to keep free. `EventLogSource.reuse`
+makes that a caller's decision, and the window passes the set of locators the
+warm actually finished. A staleness window was the alternative and is a
+guess; this is a fact the caller already has.
+
+**Progress has to reach inside one locator.** The existing bar counts files,
+so a single channel sat at `0 / 1` for a minute, which is what a hang looks
+like. `prepare` gained a `tick(path, count)` callback, wired only on the
+inline path -- that runs in the caller's worker thread where a callback is
+just a call, whereas the process pool would need a queue for granularity it
+does not need. The bar still counts files; the status line carries the events.
+
+**Cancelling a render is safe, unlike cancelling an index.** `IndexWorker`
+cancels between files on purpose: abandoning a half-written sidecar is the
+corruption the atomic rename exists to prevent. A spill is the opposite --
+the `.part` rename means an incomplete render never becomes a spill -- so it
+is the one thing here that can be stopped partway. Two consequences: `tick`
+returning False must set `PrepareResult.cancelled`, and a cancelled render
+must be **dropped from the open** rather than opened anyway, because opening
+it would redo on the GUI thread the minute of work the reader just cancelled.
+
+**The locator carries its own options.** `evt:System?hours=168&level=3`. The
+dialog's choices have to survive three journeys -- to the warm on a worker
+thread, to the open on the GUI thread, and into a saved profile -- and every
+one of those already passes the locator string around. The alternative was
+four new fields on `OpenOptions`, which is TOML-serialised, so it would have
+meant a profile schema change to express what a query string expresses
+already. It also keeps §18.3's cache key honest for nothing: two windows onto
+one channel are two different spills, and now have two different locators to
+say so. `hours=0` means the whole channel and an absent `hours` means the
+default window; collapsing those would make the dialog's "Everything"
+silently mean "last 24 hours".
+
+**And one finding worth recording, because it is surprising.** A real channel
+is **not strictly time-ordered**. `EvtQuery` returns records in the order they
+were written, and a provider that buffers can write one whose `TimeCreated`
+precedes a record already stored: measured on this machine's System channel,
+5 backward steps in 4000 events, the worst 1.4 s. This needs nothing new --
+`FileIndex.order` already carries a permutation for out-of-order text logs and
+covers it unchanged -- but a test asserting the spill was ascending would have
+been asserting something false about Windows, and it was written before being
+run.
+
+### 18.11 What M10a found, and why §18 was wrong four times
+
+Four corrections, all from running something rather than reasoning about it.
+Two came from stage A and are below; §18.4's render-context claim and §18.5's
+whole strategy are recorded in those sections.
+
+**Stage A is `tools/evt_spill.py`: a committed harness that writes a real
+channel in §18.2's line shape using `Get-WinEvent`, so the format could be put
+through the real indexer before any of §18.4 existed.** It cost an afternoon and
+it corrected two of §18.2's five rules. The method is the point: the file the
+engine indexed was produced by a different mechanism than the one phase 2 will
+ship, so it could only test the *format*, which is exactly what needed testing.
+
+**What worked, first time and exactly as specified.** A System channel of 400
+events indexes to 400 entries on the **fast path** (`fast_path=True`,
+`iso_t_dot_z`), strictly ascending, with the severity histogram matching the
+writer's own count row for row -- `{INFO: 383, ERROR: 15, WARNING: 2}`. §4.4's
+vectorised extraction, §2.2's microsecond truncation, the `Z`-to-wall-time
+conversion in `index.extract`, and the severity classifier all accepted the
+format untouched. **The §18.2 line shape is sound and the "layers 2-4 need no
+change" claim holds.**
+
+**Correction 1: detection cannot be left to itself** (§18.2 rules 2 and 5).
+Scored on physical lines, a channel with multi-line descriptions starves every
+candidate. A real Application channel -- 400 events, 6908 physical lines -- put
+the best candidate at **5%**, below the 25% floor, and indexed to **zero
+entries**. And on the channel that did detect, the winner was `strace_hms`:
+unanchored, so it also matches times inside description text, 0.7833 against
+`iso_t_dot_z`'s 0.78, and **dateless**, so `infer_date` would have stamped the
+entire channel with the file's mtime. Both are answered by declaring the format,
+which the spill writer is uniquely well placed to do.
+
+**Correction 2, and it is not ours.** ✅ **Fixed 2026-11-29** -- see §4.3
+steps 2b and 5, and backlog item 16. `force_format` (FR-13) **did not bypass
+the match-rate floor** -- it narrows the catalogue and the floor then rejected the
+single remaining candidate. So declaring the format is necessary and, today,
+still not sufficient. The measured cliff is **four continuation lines per
+entry**: at three, 200 entries index correctly; at four, the same file indexes
+to zero, detected or forced.
+
+That is a **shipped v1.0 defect with nothing to do with Event Log**, and the
+corpus that exposes it is mainstream -- a Java or .NET stack trace, a Python
+traceback, an MSI log, a pretty-printed payload. It also undermines the premise
+M8a was built on, which was that hiding the body of a stack trace made the
+minimap worth less than it should be; those files do not open at all. It is
+`docs/BACKLOG.md` item 16. It was fixed before M10b rather than worked around:
+detection now votes only on lines that could open an entry, and a real
+Application channel went from **0 to 400 entries** while a System channel
+began *detecting* `iso_t_dot_z` on the fast path instead of a dateless
+`strace_hms`. The original note, kept because the reasoning still holds: it
+had to come first -- not
+because phase 2 could not proceed without it, but because phase 2's own corpus
+was indistinguishable from the defect while it stood.
+
+**The generalisable lesson, which is worth more than either fix.** A format
+whose correctness depends on a *ratio over physical lines* is fragile in exactly
+proportion to how much text an entry carries -- and a record-oriented source
+carries more than a line-oriented one by nature. Event Log did not create this;
+it is simply the first source verbose enough to make it unmissable.
+
+### 18.12 Milestones
 
 | M | Deliverable | Proves |
 |---|---|---|
-| **M10a** | No UI. The §18.2 line shape, produced by the `wevtutil` scaffold (§18.4), opened and indexed by the existing pipeline. Then `ctypes` bindings for `EvtQuery`/`EvtNext`/`EvtRender`/`EvtClose`, and **the §18.5 measurement** | That layers 2-4 are genuinely untouched, measured rather than asserted; and the one number the rest of the design waits on |
-| **M10b** | `EventLogSource` for saved `.evtx`: spill, cache key, render-format version, severity mapping, open dialog path. No follow | The frozen case, against a locator that cannot change underneath it. Settles the format while nothing is moving |
-| **M10c** | Live channels: `EvtSubscribe` pull model, durable spill, bookmark, `ChangeKind.GAPPED` | **The claim that `FollowEngine` needs no change.** Also the history-retention property of §18.3 |
+| **M10a** ✅ | No UI. Stage A (`tools/evt_spill.py`), the `ctypes` bindings (`logweave/source/wevtapi.py`) and the §18.5 measurement (`tools/bench_evt.py`) | **Done 2026-11-29.** Stage A proved layers 2-4 untouched and corrected two of §18.2's five rules -- and found a shipped v1.0 defect (backlog item 16, §18.11). The bindings read a real channel; 13 tests, the FILETIME arithmetic tested on every platform because it is the part that can be silently wrong. **The measurement changed the design three times** (§18.5): a description costs 5-7x everything else, threading does not rescue it, and §18.4's render-context claim was wrong and also irrelevant. §18.7's prefilter is now the mechanism rather than a mitigation |
+| **M10b** ✅ | `EventLogSource` (`source/eventlog.py`), the factory (`source/factory.py`), `LogSource.declared_format` and `index_path` | **Done 2026-11-29.** One class, both locators. A 21 MB `.evtx` renders to 48 235 entries and a channel to 218, both on the fast path, merged against a gzipped text log in one session -- and the gzip is backlog item 15, fixed by the same factory. 40 tests. The 11.4 s for 48 k events matches §18.5's 250 us/event almost exactly, which is the measurement validating itself. Found the double-`Z` defect: a line that detected, indexed and sorted correctly while every message began with a stray character |
+| **M10b'** ✅ | The render on the worker thread (`prepare.warm_one` through the factory), `EventLogSource.reuse`, sub-file progress and cancel, `Open Event Log...` (`ui/eventlogdialog.py`), the `evt:` query string, profiles | **Done 2026-11-29.** 26 further tests. Opening a channel from the GUI no longer blocks it, renders once rather than twice (1500 events: 0.11 s after a warm against ~0.4 s to redo), reports events as it goes and can be cancelled mid-render. Corrected §18.10's claim that profiles already worked. Found that a real channel is not strictly time-ordered |
+| **M10c** ✅ | Live channels: `EvtSubscribe` pull model, durable spill, bookmark, `ChangeKind.GAPPED`, `source/spillcache.py`, backlog item 13(a) | **Done 2026-11-29.** 44 further tests. A channel reopens onto its own spill and continues from its bookmark rather than re-rendering; a channel that wrapped past the resume point reports a gap and keeps the history it has. Following appends on the subscription thread and the merge extends as built -- §18.6's claim held. §18.3 corrected twice: the bookmark is a neighbouring file, not a header, and the LRU cap it relied on needed a tier for the one eviction that loses data |
 | **M10d** | The channel picker, record counts, readability marking, the XPath prefilter | FR-10 complete; the Security-channel volume case bounded |
 | **M10e** | Structured payload as a detail treatment | **Closes ADR 5.** Event Log is what makes that ADR due -- it is the same feature the appendix defers for CSV and JSONL, and a structured source is what gives it a reason to exist |
 
-**Item 13 (cache housekeeping) precedes M10c**, per §18.3.
+**All three backlog dependencies are discharged.** Item 16 (the multi-line
+detection cliff) had to precede M10b because phase 2's own corpus triggered it;
+item 15 (the source factory `GzipSource` had been waiting on since
+D12) shipped **as part of** M10b per §18.10; and item 13(a) (the LRU sweep
+nothing called) shipped **with** M10c, because that is where the spill becomes
+durable and unbounded per §18.3. Two of the three were defects in **shipped**
+v1.0 code that phase 2 found rather than created, which is the strongest
+argument available for building stage A before anything else: it was the first
+thing to feed the engine a corpus the generator does not produce.
+
+**What remains is M10d and M10e only.** Neither is a dependency on anything
+else, and neither blocks the other.
 
 **Remote channels are deep backlog, not phase 2.** `EvtOpenSession` with
 `EvtRpcLogin` would read another machine's channel directly, and it is cheap to
@@ -3772,7 +4140,7 @@ Each gets a short `docs/ADR/NNN-*.md` when it is taken:
    settle this ADR without any native code.
 5. A readable-message-plus-detail-pane treatment for CSV and JSONL, post-v1 — the
    enhancement D17 defers. **Phase 2 makes this due rather than optional**: an
-   Event Log record is structured by nature, so §18.10's M10e is this ADR under
+   Event Log record is structured by nature, so §18.12's M10e is this ADR under
    another name, and taking it there settles CSV and JSONL with it.
 6. Whether a VSS snapshot read (§7.1.1 rung 4) may be re-taken periodically to
    approximate follow on a locked file, or stays strictly one-shot.

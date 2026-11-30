@@ -41,12 +41,31 @@ class IndexWorker(QObject):
     finished = Signal(object)
     """The `PrepareResult`. Emitted on cancellation too, with `cancelled` set."""
 
+    records = Signal(str, int)
+    """
+    locator, records rendered so far -- progress *inside* one file.
+
+    Only a rendering source emits this, and only an Event Log renders: at
+    250-300 us an event (SPEC 18.5) a channel can take a minute, and `0 / 1`
+    held for a minute is indistinguishable from a hang. A text file indexes
+    far too fast to be worth the signal traffic.
+    """
+
     def __init__(self, paths: list[Path], *, root: Path | None = None,
                  use_cache: bool = True, workers: int | None = None,
-                 formats: dict[str, str] | None = None):
+                 formats: dict[str, str] | None = None,
+                 spill_root: Path | None = None):
         super().__init__()
         self._paths = list(paths)
         self._root = root
+        self._spill_root = spill_root
+        """
+        Where a rendered spill goes, or None for the shared default.
+
+        Carried so that a session with its own `cache_root` keeps all of its
+        cache there -- see `Session.spill_root`. The warm is the only place a
+        spill is written, so this is the only place it has to be passed.
+        """
         self._use_cache = use_cache
         self._workers = workers
         self._formats = dict(formats or {})
@@ -73,6 +92,8 @@ class IndexWorker(QObject):
                 progress=self._on_file,
                 cancelled=lambda: self._cancel,
                 formats=self._formats,
+                tick=self._on_records,
+                spill_root=self._spill_root,
             )
         except Exception as exc:                        # noqa: BLE001
             # Warming is an optimisation. Whatever went wrong here, the window
@@ -85,6 +106,17 @@ class IndexWorker(QObject):
 
     def _on_file(self, done: int, total: int, got: Prepared) -> None:
         self.progress.emit(done, total, Path(got.path).name, got.status)
+
+    def _on_records(self, path: str, count: int) -> bool:
+        """
+        Emit the count and report whether to keep going.
+
+        The return value is the cancel channel, which is why this is a
+        callback and not only a signal: `prepare` asks, rather than being
+        told, so the decision is read at a point where stopping is safe.
+        """
+        self.records.emit(path, count)
+        return not self._cancel
 
 
 def start(worker: IndexWorker, owner: QObject) -> QThread:

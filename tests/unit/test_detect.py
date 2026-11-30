@@ -17,8 +17,10 @@ from logweave.index import extract as ex
 from logweave.index.detect import (
     LEADING_SLACK,
     MIN_MATCH_RATE,
+    Candidate,
     Detection,
     detect,
+    entry_candidate_lines,
     sample_indices,
 )
 from logweave.index.layouts import BY_NAME, CATALOGUE, Semantics
@@ -331,3 +333,140 @@ def test_undecodable_bytes_do_not_stop_detection(corpus, manifests, name):
         dtype=np.int64,
     )
     assert np.array_equal(idx.ts.astype(np.int64), expected)
+
+
+# ---------------------------------------------------------------------------
+# continuation lines and the match-rate floor -- backlog item 16
+# ---------------------------------------------------------------------------
+
+def write_multiline(path, entries=200, continuation=4, indent="    "):
+    """A log of `entries` entries, each carrying `continuation` extra lines."""
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        for i in range(entries):
+            fh.write(f"2026-11-29T10:{i // 60:02d}:{i % 60:02d}.000000Z ERROR boom {i}\n")
+            for f in range(continuation):
+                fh.write(f"{indent}at com.example.Thing.method{f}(Thing.java:{f + 10})\n")
+
+
+@pytest.mark.parametrize("continuation", [0, 1, 3, 4, 8, 30])
+def test_multi_line_entries_do_not_starve_detection(tmp_path, continuation):
+    """
+    **Backlog item 16, and it was a shipped v1.0 defect.**
+
+    `MIN_MATCH_RATE` is a share of *sampled lines*, so before
+    `entry_candidate_lines` existed a log whose entries carried their own lines
+    pushed every candidate under the floor and detected nothing. The cliff was
+    exact and it was at **four**: at three continuation lines an entry all 200
+    entries indexed, at four none did -- and `force_format` could not override
+    it, because FR-13 narrows the catalogue and leaves the floor in place.
+
+    Parameterised across the cliff rather than tested at one depth, because the
+    old behaviour was *correct* at 0-3 and the bug only appeared past it. A
+    single-depth test is exactly how this survived to v1.0: the corpus
+    generator's multi-line scenario stays under four lines, so the whole suite
+    stayed green while the mainstream case -- a Java or .NET stack trace, a
+    Python traceback, an MSI log -- opened as an empty window.
+    """
+    p = tmp_path / f"ml_{continuation}.log"
+    write_multiline(p, entries=200, continuation=continuation)
+    det, _ = detect_file(p)
+
+    assert det.ok, f"{continuation} continuation lines an entry detected nothing"
+    assert det.fmt.name == "iso_t_dot_z"
+    assert det.fast_path, "must stay on the vectorised path (SPEC 4.4)"
+    assert det.match_rate > MIN_MATCH_RATE
+
+
+def test_indented_and_empty_lines_are_not_candidates_to_open_an_entry(tmp_path):
+    """
+    The filter is structural and positive -- indentation, not "nothing matched".
+    """
+    p = tmp_path / "shape.log"
+    p.write_bytes(
+        b"2026-11-29T10:00:00.000000Z ERROR one\n"
+        b"    indented continuation\n"
+        b"\ttab continuation\n"
+        b"\n"
+        b"2026-11-29T10:00:01.000000Z ERROR two\n"
+    )
+    _, buf, starts, lens = read(p)
+    opening = entry_candidate_lines(buf, starts, lens)
+    # Only lines 0 and 4 can open an entry; the sample is far under
+    # MIN_ELIGIBLE_LINES, so the filter stands aside and returns everything.
+    assert starts.size == 5
+    assert opening.tolist() == list(range(5))
+
+
+def test_the_filter_excludes_continuations_once_there_are_enough_to_vote_with(tmp_path):
+    p = tmp_path / "big.log"
+    write_multiline(p, entries=200, continuation=4)
+    _, buf, starts, lens = read(p)
+    opening = entry_candidate_lines(buf, starts, lens)
+    assert starts.size == 1000
+    assert opening.size == 200, "one eligible line per entry"
+    assert np.array_equal(opening, np.arange(200) * 5)
+
+
+def test_a_format_that_indents_every_line_is_not_penalised(tmp_path):
+    """
+    `MIN_ELIGIBLE_LINES` stands the filter down when indentation carries no
+    information -- fixed-width columns with leading padding, for instance.
+    Without this guard the filter would shrink such a file's sample to nothing.
+    """
+    p = tmp_path / "padded.log"
+    with p.open("w", encoding="utf-8", newline="\n") as fh:
+        for i in range(200):
+            fh.write(f"  2026-11-29T10:00:{i % 60:02d}.000000Z INFO padded {i}\n")
+    _, buf, starts, lens = read(p)
+    assert entry_candidate_lines(buf, starts, lens).size == starts.size
+
+    det, _ = detect_file(p)
+    assert det.ok and det.fmt.name == "iso_t_dot_z"
+
+
+def test_unindented_junk_still_fails_the_floor(tmp_path):
+    """
+    The non-circularity guard, and the reason the filter is not "exclude any
+    line no candidate matched".
+
+    That version is tempting and would lift every candidate's rate to 100%,
+    leaving the floor unable to reject anything at all -- including a file that
+    genuinely has no timestamps. An *unindented* unexplained line must still
+    count against the rate, so FR-19 can still answer "I do not know".
+    """
+    p = tmp_path / "junk.log"
+    with p.open("w", encoding="utf-8", newline="\n") as fh:
+        for i in range(20):
+            fh.write(f"2026-11-29T10:00:{i % 60:02d}.000000Z INFO real {i}\n")
+        for i in range(180):
+            fh.write(f"this line has no timestamp at all, number {i}\n")
+    det, _ = detect_file(p)
+    assert not det.ok, "10% of unindented lines must not clear the 25% floor"
+    assert any("below the" in n for n in det.notes)
+
+
+def test_a_dateless_format_does_not_win_on_a_sub_noise_margin():
+    """
+    The second half of backlog item 16, and it is independent of the first.
+
+    On a real Event Log channel `strace_hms` beat `iso_t_dot_z` 0.7833 to 0.78,
+    because it is unanchored and so also matched clock times inside message
+    text. `strace_hms` is **dateless**, so `infer_date` would then have stamped
+    a channel spanning months with the file's mtime -- one day, silently, which
+    is risk R4 exactly.
+
+    A match rate measured over 300 sampled lines cannot distinguish 78.3% from
+    78.0%, so `rank` rounds to 1% and lets `specificity` decide. Asserted on
+    the rule rather than on the channel that found it, because the margin was
+    an accident of one machine's logs and the rule is what has to hold.
+    """
+    iso = Candidate(BY_NAME["iso_t_dot_z"], matched=780, sampled=1000)
+    strace = Candidate(BY_NAME["strace_hms"], matched=783, sampled=1000)
+
+    assert strace.rate > iso.rate, "the premise: the dateless one does match more"
+    assert iso.fmt.specificity > strace.fmt.specificity
+    assert iso.rank > strace.rank, "a 0.3% margin must not outrank specificity"
+
+    # A real difference still decides, so the floor's purpose is intact.
+    clear = Candidate(BY_NAME["strace_hms"], matched=900, sampled=1000)
+    assert clear.rank > iso.rank

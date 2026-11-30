@@ -35,6 +35,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from ..source.factory import is_event_locator
 from .model import (
     SELECT_NEWEST,
     SELECT_WITHIN,
@@ -130,6 +131,18 @@ def _key(path: Path) -> str:
 def _resolve_one(spec: SourceSpec, out: Resolution, *,
                  now: float | None) -> list[Path]:
     if not spec.is_glob:
+        if is_event_locator(spec.path):
+            # An `evt:` locator names a channel, not a file, so there is
+            # nothing on disk to confirm and `is_file()` is simply the wrong
+            # question -- it answered False and the channel was reported
+            # missing. Whether the channel exists and may be read is settled
+            # when it is opened, where the failure taxonomy can say which of
+            # the two went wrong (SPEC 18.8); guessing here would mean
+            # querying it twice to produce a worse message.
+            #
+            # A saved `.evtx` takes the branch below and is checked normally,
+            # because that one really is a file.
+            return [Path(spec.path)]
         path = Path(spec.path)
         if path.is_file():
             return [path]

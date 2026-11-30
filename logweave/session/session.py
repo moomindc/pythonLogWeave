@@ -218,6 +218,23 @@ class Session:
     def __init__(self, *, use_cache: bool = True, cache_root: Path | None = None):
         self.use_cache = use_cache
         self.cache_root = cache_root
+        self.spill_root = (Path(cache_root) / "spill") if cache_root else None
+        """
+        Where rendered spills go, or None for the shared default.
+
+        A spill is **durable and shared between sessions** by design (SPEC
+        18.3) -- that is the whole point of it -- so this is not a
+        session-scoped cache. What it is for is honouring `cache_root`: a
+        session told to keep its cache somewhere specific should keep *all* of
+        it there, and before M10c an Event Log would have written into the
+        user's real `%LOCALAPPDATA%` cache regardless. A test that redirected
+        the cache root was still polluting it, and so would any embedding
+        application.
+
+        A subdirectory rather than `cache_root` itself, because `spillcache`
+        and `sidecar` each sweep their own directory wholesale and sharing one
+        would have each counting the other's bytes against its cap.
+        """
         self.sources: list[SessionSource] = []
         self._merge = None
         self._filtered = None
@@ -237,7 +254,8 @@ class Session:
     # ------------------------------------------------------------------
 
     def add_files(self, paths: list[Path | str],
-                  options: list[OpenOptions] | None = None) -> OpenResult:
+                  options: list[OpenOptions] | None = None,
+                  warmed: set[str] | None = None) -> OpenResult:
         """
         Open and index files, then rebuild the merge once for the whole batch.
 
@@ -247,16 +265,32 @@ class Session:
         `options` is one `OpenOptions` per path, or None for the ordinary case
         where the session works everything out itself. A profile supplies them
         (FR-49); a drag-and-drop never does.
+
+        `warmed` names the locators `session.prepare` has **just** rendered on
+        a worker thread. For a text file warming only means a sidecar exists,
+        so the set changes nothing; for an Event Log channel the render is the
+        expensive part and would otherwise be repeated here, on the very
+        thread the warm existed to keep free (see `EventLogSource.reuse`).
         """
-        from ..source.file import FileSource
+        from ..source.factory import make_source
 
         result = OpenResult()
         for i, raw in enumerate(paths):
             path = Path(raw)
             opts = options[i] if options and i < len(options) else None
             try:
-                src = FileSource(path,
-                                 encoding_override=opts.encoding if opts else "")
+                # The factory, not a hardcoded `FileSource` -- SPEC 18.10.
+                # `str(raw)` rather than `path`, because an `evt:` locator is
+                # a channel name and `Path` would mangle it.
+                extra = ({"reuse": True}
+                         if warmed and str(raw) in warmed else {})
+                if self.spill_root is not None:
+                    extra["cache_directory"] = self.spill_root
+                src = make_source(
+                    str(raw),
+                    encoding_override=opts.encoding if opts else "",
+                    **extra,
+                )
                 src.open()
                 self._add_source(src, path, result, opts)
             except (SourceError, OSError) as exc:
@@ -271,14 +305,23 @@ class Session:
         from ..index.civil import epoch_us_to_wall_us
 
         order = len(self.sources)
+        # SPEC 18.10 item b: one argument used to be both the file to index
+        # and the thing to display. A record-oriented source renders a spill,
+        # so the sidecar and the mtime belong to *that*, while the alias and
+        # origin belong to the channel. `Path("System").stat()` raises.
+        ipath = src.index_path() or path
         try:
-            mtime = epoch_us_to_wall_us(int(path.stat().st_mtime * 1_000_000))
+            mtime = epoch_us_to_wall_us(int(ipath.stat().st_mtime * 1_000_000))
         except OSError:
             mtime = 0
 
-        outcome = open_index(src, mtime_wall_us=mtime, path=path,
+        # FR-13 still wins when a profile names a format; otherwise a source
+        # that wrote its own text is believed rather than re-detected
+        # (SPEC 18.2 rule 5).
+        forced = (opts.ts_format if opts and opts.ts_format else src.declared_format)
+        outcome = open_index(src, mtime_wall_us=mtime, path=ipath,
                              use_cache=self.use_cache, root=self.cache_root,
-                             force_format=opts.ts_format if opts else "")
+                             force_format=forced)
         index = outcome.index
         meta = src.meta
         meta.alias = meta.alias or path.stem

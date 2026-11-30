@@ -241,7 +241,7 @@ Entries per synthetic file, by default.
 
 **Raised from 20,000 after that default hid a 25x breach of NFR-5.**
 `Session.rows` was masking three whole `flags` arrays per row, so the cost of
-drawing one screen was proportional to the entries in the *source*. The README
+drawing one screen was proportional to the entries in the *source*. docs/PERFORMANCE.md
 records four measurements of it:
 
     20,000 entries a source       51 us a row
@@ -271,7 +271,7 @@ COST_PER_1K_US = (2.0, 3.2)
 """
 The recorded cost of the SPEC 14.1i defect, in us a row per 1000 entries.
 
-The range is the spread across all four of the README's measurements of it
+The range is the spread across all four of docs/PERFORMANCE.md's measurements of it
 (2.55, 2.00, 3.22, 3.18 over 20k to 25 M entries), not a fitted line. Printed
 as a range for that reason: it is near-linear rather than linear, and a single
 coefficient would imply a precision the measurements do not carry.
@@ -284,7 +284,7 @@ Below this, say so rather than print a number that cannot carry the claim.
 Not a sharp edge. At 200,000 entries the recorded rate puts a reintroduced
 defect at 400-640 us a row, still well outside the 1-13% run-to-run spread
 this harness shows on its per-row figure; by 20,000 it is 40-64 us, which is
-not. The README's own table has 250,000 at 0.50 ms a row, measured, which is
+not. docs/PERFORMANCE.md's own table has 250,000 at 0.50 ms a row, measured, which is
 the nearest thing to a calibration point for this line.
 """
 
@@ -392,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
     # as a clean bill of health.
     print()
     print(f"sensitivity: {args.entries:,} entries a file.")
-    # The derived range is anchored on the README's four measurements of the
+    # The derived range is anchored on docs/PERFORMANCE.md's four measurements of the
     # defect, which run 2.0-3.2 us a row per thousand entries from 20,000 to
     # 25 M. Both ends are printed rather than a fitted coefficient, because
     # near-linear is what the data supports and no more than that. Anchoring

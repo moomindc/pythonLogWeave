@@ -172,6 +172,28 @@ class ChangeKind(StrEnum):
     VANISHED = "vanished"
     UNREACHABLE = "unreachable"
 
+    GAPPED = "gapped"
+    """
+    Records existed that we will never see. **SPEC 18.6, the only member
+    phase 2 adds.**
+
+    Not the same as ``TRUNCATED``, which is why it is its own member rather
+    than a note on one. Truncation means *what we already read is gone from
+    the source* -- we still hold it, and SPEC 7.2's answer is to re-index into
+    a new generation. A gap means *something happened that we never read at
+    all*: an Event Log channel is a circular buffer, so a channel that wrapped
+    past our resume point while LogWeave was closed has discarded records that
+    were never ours. Nothing can recover them, and the only honest response is
+    to say where the hole is.
+
+    It is reported rather than inferred. ``EvtSubscribeStrict`` refuses the
+    subscription instead of silently resuming at the nearest surviving record,
+    which is the only reason this is knowable at all -- and it is knowable
+    **only** on the thread holding the subscription, which is why
+    ``FollowEngine`` has to carry a kind for these sources instead of asking
+    again later.
+    """
+
 
 @dataclass
 class ChangeEvent:
@@ -261,6 +283,31 @@ class LogSource(ABC):
         buf = self.read_range(start, end)
         at = buf.find(needle)
         return -1 if at < 0 else start + at
+
+    declared_format: str = ""
+    """
+    A catalogue timestamp format this source *knows* it serves, or empty.
+
+    Empty for anything we did not write, which is almost everything: a log
+    file's format is a property of the file and detection is the only honest
+    way to learn it. A source that **renders its own text**, though, knows what
+    it emitted, and asking a heuristic to guess is choosing a coin toss over a
+    fact -- see `eventlog.DECLARED_FORMAT` for the coin toss that was actually
+    lost. The session passes this as FR-13's `force_format` unless a profile
+    overrides it, so a reader can still say otherwise.
+    """
+
+    def index_path(self) -> Path | None:
+        """
+        The local file that *is* the bytes this source serves, if there is one.
+
+        None for a source whose locator is already that file -- `FileSource`,
+        where the caller has the path already and nothing is gained by asking.
+        A record-oriented source returns its **spill**, because that is what
+        the sidecar keys on and what has an mtime: a channel locator is a name
+        like `System`, and `Path("System").stat()` raises (SPEC 18.10 item b).
+        """
+        return None
 
     def data_start(self) -> int:
         """

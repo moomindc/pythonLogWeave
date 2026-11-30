@@ -117,13 +117,28 @@ class SourceSpec:
     def is_glob(self) -> bool:
         return bool(self.glob)
 
+    @property
+    def is_event(self) -> bool:
+        """
+        Whether this source names an Event Log channel rather than a path.
+
+        D10's rule that a profile is machine-specific still holds -- a channel
+        is *more* machine-specific than a path, not less. What does not hold is
+        `is_absolute`: `evt:System` is a name, and there is no absolute form of
+        it to require. Without this the spec was reported as invalid with a
+        message about absolute paths, which is true and useless.
+        """
+        from ..source.factory import is_event_locator
+
+        return bool(self.path) and is_event_locator(self.path)
+
     def validate(self) -> str:
         """Empty if this spec is usable, else what is wrong with it."""
         if not self.target:
             return "a source with neither a path nor a glob"
         if self.path and self.glob:
             return f"{self.target}: a source has a path or a glob, not both"
-        if not PurePath(self.target).is_absolute():
+        if not self.is_event and not PurePath(self.target).is_absolute():
             return (f"{self.target}: paths must be absolute -- a profile is "
                     "machine-specific by design (D10)")
         if self.select not in SELECTIONS:

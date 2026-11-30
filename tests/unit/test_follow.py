@@ -855,3 +855,94 @@ def test_appended_rows_are_in_the_overview_strips_without_a_rebuild(followed, po
     second = session.overview.minimap(16)
     assert int(second.counts.sum()) == session.total_rows
     assert not np.array_equal(first.counts, second.counts)
+
+
+# ---------------------------------------------------------------------------
+# gaps -- SPEC 18.6, the one ChangeKind phase 2 adds. M10c
+# ---------------------------------------------------------------------------
+
+def test_gapped_is_its_own_kind_and_not_a_flavour_of_truncation():
+    """
+    They are opposites, which is why `GAPPED` is a member rather than a note.
+
+    Truncation means *what we already read is gone from the source* -- we still
+    hold it, and SPEC 7.2 re-indexes into a new generation. A gap means
+    *something existed that we never read at all*, and nothing can recover it.
+    """
+    from logweave.source.base import ChangeKind as Kind
+
+    assert Kind.GAPPED != Kind.TRUNCATED
+    assert Kind.GAPPED.value == "gapped"
+
+
+def test_a_reported_gap_survives_to_the_owner_thread(followed, poller):
+    """
+    `_on_change` discards the poller's `kind` on purpose -- it is a guess from
+    four numbers, and `apply` can ask `FileSource.detect_change` properly.
+    `GAPPED` is the exception: it is `EvtSubscribeStrict`'s *refusal*, visible
+    only on the thread that held the subscription, and by the time `apply` runs
+    the subscription has been re-established and reports nothing unusual. A
+    kind no later question can answer has to be carried.
+    """
+    from logweave.source.base import ChangeEvent
+    from logweave.source.base import ChangeKind as Kind
+
+    session, engine, a, _b = followed
+    src = session.sources[0].source
+    before = session.sources[0].index.n
+
+    add(a, "a", range(20, 30, 2))
+    engine._on_change(ChangeEvent(source_id=src.id, kind=Kind.GAPPED,
+                                  note="the channel wrapped"))
+    tick = engine.apply()
+
+    assert tick.gapped == [0]
+    assert tick.anything
+    assert engine.states[str(src.id)].gaps == 1
+    # The appended bytes are still indexed: there is nothing to repair, only
+    # something to say.
+    assert session.sources[0].index.n > before
+    assert 0 in tick.changed
+
+
+def test_a_gap_is_reported_once_and_not_latched(followed):
+    """
+    `state.reported` is consumed by the apply that acts on it. Left set, every
+    later tick for a healthy channel would claim a fresh gap.
+    """
+    from logweave.source.base import ChangeEvent
+    from logweave.source.base import ChangeKind as Kind
+
+    session, engine, a, _b = followed
+    src = session.sources[0].source
+    add(a, "a", range(20, 24, 2))
+    engine._on_change(ChangeEvent(source_id=src.id, kind=Kind.GAPPED))
+    assert engine.apply().gapped == [0]
+
+    add(a, "a", range(24, 28, 2))
+    engine._on_change(ChangeEvent(source_id=src.id, kind=ChangeKind.APPENDED))
+    second = engine.apply()
+    assert second.gapped == []
+    assert engine.states[str(src.id)].gaps == 1
+
+
+def test_an_ordinary_append_still_discards_the_pollers_guess(followed, poller):
+    """
+    The exception must stay narrow. Everything other than `GAPPED` is still
+    re-derived on the owner thread, so a poller that guesses wrong about a file
+    cannot make the engine act on it.
+    """
+    from logweave.source.base import ChangeEvent
+    from logweave.source.base import ChangeKind as Kind
+
+    session, engine, a, _b = followed
+    src = session.sources[0].source
+    before = session.sources[0].index.n
+    add(a, "a", range(20, 26, 2))
+
+    # A deliberate lie: the file was appended to, not truncated.
+    engine._on_change(ChangeEvent(source_id=src.id, kind=Kind.TRUNCATED))
+    tick = engine.apply()
+
+    assert tick.truncated == [], "the guess must not be believed"
+    assert session.sources[0].index.n > before

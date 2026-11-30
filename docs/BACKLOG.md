@@ -1,31 +1,38 @@
-# LogWeave — Backlog and plan to v1.0
+# LogWeave — Backlog
 
 | | |
 |---|---|
 | **Status** | Live — the ordered plan of record |
-| **Date** | 2026-11-27 |
+| **Date** | 2026-11-29 |
 | **Owner** | Dan |
-| **Companions** | [`PRD.md`](PRD.md) (what and why), [`SPEC.md`](SPEC.md) (how), [`../README.md`](../README.md) (what each milestone found) |
+| **Companions** | [`PRD.md`](PRD.md) (what and why), [`SPEC.md`](SPEC.md) (how), [`JOURNAL.md`](JOURNAL.md) (what each milestone found), [`PERFORMANCE.md`](PERFORMANCE.md) (numbers at scale) |
 
-M0 to M8a have shipped, and **M9's ship gate is now empty** — items 4, 5 and 6
-are done, NFR-12 is settled by measurement, and the signing certificate is
-deferred to 1.1 as item 12. **M9's work is in the tree uncommitted**, which is
-the one thing standing between this document and a tagged v1.0.
+**v1.0 shipped on 2026-11-26** and is committed. M0 to M9 are done, the ship
+gate closed empty, and the harness debt that let items 0 and 1 hide is paid.
 
-The **harness debt** that let item 0 and item 1 hide is now paid too, so what
-is left is Tier 2 -- measured, bounded and explicitly after v1.0 -- and items 12
-and 13: the signing certificate, and the sidecar cache housekeeping that SPEC
-§5.4 and PRD Q8 both already promise and nothing performs.
+**Phase 2 — the Windows Event Log (FR-10) — is in progress**, and is the only
+active line of work: M10a, M10b, M10b' and M10c have landed, leaving M10d (the
+channel picker) and M10e (structured payloads). SPEC §18 carries the design,
+[`JOURNAL.md`](JOURNAL.md) what building it has found so far.
 
-This document exists because the remaining work is no longer organised by
-milestone. It is three different kinds of thing — a defect in shipped code, the
-v1.0 ship gate, and a set of measured budget breaches that breach nothing anyone
-is hitting today — and the order they should be done in is not the order they
-were written down in. SPEC §14.2 keeps the performance items in priority order
-among themselves; this is the whole remaining tree, across documents.
+Everything else here is deferred rather than owed:
 
-Every claim below is either cited to a measurement in `README.md` / SPEC §14, or
-marked as unmeasured.
+* **item 12** — the Authenticode certificate. A purchase, not a task.
+* **item 13 (b)-(d)** — the rest of cache housekeeping. (a), which is the part
+  that made SPEC §5.4's cap true rather than promised, shipped with M10c.
+* **items 7-11** — five measured budget breaches, bounded, none of them hit by
+  anything anyone is doing today.
+* **item 14** and the **cut-from-v1** table — out of scope by decision.
+
+This document exists because the remaining work is not organised by milestone.
+It is several different kinds of thing -- a defect in shipped code, a ship
+gate, a measured budget breach, a purchase -- and the order they should be done
+in is not the order they were written down in. SPEC §14.2 keeps the performance
+items in priority order among themselves; this is the whole remaining tree,
+across documents.
+
+Every claim below is either cited to a measurement in `PERFORMANCE.md`
+/ SPEC §14, or marked as unmeasured.
 
 ---
 
@@ -162,9 +169,12 @@ Guarded by `tests/unit/test_rowcost.py`, which asserts the shape of the access
 rather than its duration: a `FileIndex` whose three column properties raise on
 use still serves `rows()`. A timing test would have to be slow to be sensitive,
 and a sensitive one would be flaky; the thing that was wrong was *which object
-was indexed*, so that is what is asserted. See `README.md` for the full finding.
+was indexed*, so that is what is asserted. See `JOURNAL.md` for the full finding.
 
-### 2. Land the uncommitted tree
+### 2. Land the uncommitted tree ✅ **DONE 2026-11-26**
+
+Committed as `1.0`, `1.0a` and `1.0b`. The two test failures below are the part worth keeping: neither was what its
+failure message said it was.
 
 ~2,900 lines across M8a (the minimap as a text map, multi-line entries drawn in
 full, severity on the timeline), the per-file time-offset dialog (FR-18's UI) and
@@ -229,6 +239,98 @@ in the set. At 20 M rows this change takes a ~20 s freeze to ~2.5 s, and §6.3's
 parallel build is what takes 2.5 s to something a reader would not notice.
 
 ---
+
+### 16. Multi-line entries past four lines index to **nothing** ✅ **FIXED 2026-11-29**
+
+**Found 2026-11-29 by `tools/evt_spill.py` (SPEC §18.11), which was written to
+test an Event Log format and found a defect in the shipped product instead.**
+
+**A log whose entries average five or more physical lines opens as zero entries,
+and the user cannot override it.** Measured, 200 entries per file:
+
+| continuation lines per entry | physical lines | entries indexed |
+|---|---|---|
+| 0 | 200 | 200 |
+| 3 | 800 | 200 |
+| **4** | **1000** | **0** |
+| 8 | 1800 | 0 |
+
+The cliff is exact and the arithmetic is obvious once seen. `index.detect`
+scores each candidate format over sampled **physical lines**
+(`_scan_candidate`), and `MIN_MATCH_RATE = 0.25` is the floor below which it
+declares no format (SPEC §4.3 step 8, FR-19). One timestamped line in five is
+20%. **There is no notion of a continuation line in the denominator**, so a
+format that explains every entry perfectly is rejected for not explaining the
+stack traces.
+
+**`force_format` does not rescue it**, which is the part that makes this a
+defect rather than a limitation. FR-13 lets the reader name the format;
+`indexer` implements that by *narrowing the catalogue* to one entry, and the
+floor then rejects the sole survivor. So a reader who has explicitly said "read
+this as ISO-8601" is overruled by a heuristic, silently, and gets an empty
+window. An explicit instruction must not be subject to the confidence floor --
+the floor exists to stop *guessing*, and there is nothing to guess.
+
+**The exposed corpus is mainstream, not exotic**: Java and .NET stack traces,
+Python tracebacks, MSI verbose logs, SQL execution plans, pretty-printed JSON or
+XML payloads, and Windows Event Log descriptions. A 30-frame stack trace per
+error is ordinary in the exact logs this application exists to read.
+
+**It also undercuts M8a's premise.** That milestone's argument was that a
+minimap is worth little "while the view hides the body of every stack trace", so
+`session.rowshape` and variable row heights were built to draw them in full
+(SPEC §8.3, §9.1). Those files do not open at all, so the feature could not be
+exercised on its own motivating corpus -- and the whole suite stayed green,
+because the corpus generator's multi-line scenario stays under four lines.
+
+**The fix, and the thing to be careful about.** The denominator is wrong, not the
+floor: a line that *no* candidate explains and that is **indented relative to
+its predecessor** is a continuation, and should be excluded from the rate rather
+than counted against it. That is close to free -- the sample's line starts and
+lengths are already to hand. Two cautions:
+
+* It must not become "exclude anything that does not match", which would make
+  every rate 100% and destroy the floor's purpose entirely. The test has to be
+  a positive structural one (indentation), not the absence of a match.
+* `strace_hms` is a second, independent defect in the same area and should be
+  fixed with it. It is **unanchored and dateless**, so on the System channel it
+  outscored `iso_t_dot_z` by 0.3% of lines -- 0.7833 to 0.78 -- purely by also
+  matching times *inside* description text, and `rank` puts rate before
+  specificity. Had it won on a file that then indexed, `infer_date` would have
+  stamped every entry with the file's mtime: one day, silently, for a channel
+  spanning months. A dateless format outranking a dated one on a margin that
+  thin is not a tie-break, it is a coin toss.
+
+**FIXED 2026-11-29.** Both halves, in `logweave/index/detect.py`, and both as
+small as the diagnosis suggested:
+
+* `entry_candidate_lines` filters the sample to lines that could **open** an
+  entry. It is a change to *sampling*, not scoring -- the scan, the rank, the
+  floor, layout synthesis and its oracle cross-check are all handed line
+  indices and were untouched. 24 us on a 3000-line head chunk, once per file.
+* `Candidate.rank` rounds the match rate to **1%** instead of 0.1%, so
+  `specificity` decides a sub-noise margin.
+
+Measured after: the cliff is gone to 30 continuation lines an entry (200 of
+200 entries, fast path); a real Application channel went from **0 to 400
+entries**; and a System channel now *detects* `iso_t_dot_z` on the fast path
+where it previously chose `strace_hms`, returned 402 entries for 400 events
+and was not even ascending. Full suite green, 1598 tests, GUI included.
+
+**Seven tests in `tests/unit/test_detect.py`, and they were checked against
+the unfixed code**, because a regression test that has never failed is a
+guess. Reverting both halves fails exactly `[4]`, `[8]` and `[30]` of the
+parameterised cliff test -- `[0]`, `[1]` and `[3]` still pass, which is the
+cliff itself asserted -- plus the eligibility and rank tests. The three guard
+tests pass either way by design: they exist to prove the filter does **not**
+over-fire (a format that indents every line, and unindented junk that must
+still fail the floor), not to re-prove the bug.
+
+Written up in SPEC §4.3 steps 2b and 5, which is where the next person looks.
+
+Both were the shape SPEC §15.2 keeps naming: code that returns a plausible answer
+rather than failing. An empty window reads as "this log has nothing in it".
+
 
 ## Tier 1 — the v1.0 ship gate (M9)
 
@@ -423,7 +525,7 @@ signs the same artefact v1.0 shipped unsigned. Nothing about this gets harder by
 waiting, which is what makes it the right thing to defer rather than the right
 thing to rush.
 
-### 13. Sidecar cache housekeeping -- the cap two documents promise and nothing enforces 🆕 **1.1, and a phase-2 prerequisite**
+### 13. Cache housekeeping -- the cap two documents promised and nothing enforced -- (a) ✅ **FIXED 2026-11-29**, (b)-(d) **1.1**
 
 **Found on 2026-11-27 while benchmarking a first open against Sublime Text. Not
 a defect in what the cache does -- invalidation is thorough -- but in what ever
@@ -454,12 +556,26 @@ benchmarking, 667 MB of it indexing a throwaway 2.1 GB corpus under `C:\temp`**
 those entries had been read minutes earlier, so an LRU sweep would have kept all
 of it until the cache crossed 10 GB.
 
-**The plan, cheapest first.** Each step stands alone; (a) and (b) together are
-the honesty fix, and both are small.
+**(a) shipped with M10c on 2026-11-29.** `session.prepare` calls
+`_housekeep` after a successful warm, which sweeps **both** caches. SPEC 5.4's
+cap is now true rather than promised. (b) to (d) remain open.
+
+**Doing it found that this item was scoped too narrowly.** The measurement
+above was of the *sidecar* directory. Spills -- decompressed archives since
+D12, rendered Event Logs since M10b -- live in `%LOCALAPPDATA%\LogWeave\cache`,
+a different directory that `sidecar.sweep`'s `*.lwi` glob has never touched:
+29 files and 21.2 MB of it on this machine, all permanent. And a plain LRU is
+the wrong rule there, because evicting a **channel** spill destroys records the
+channel itself has overwritten (SPEC 18.3) while evicting a decompressed
+archive costs only the time to rebuild it. `source/spillcache.py` is the
+tiered sweep that follows, with its own 8 GiB cap.
+
+**The original plan, cheapest first.** Each step stands alone; (a) and (b)
+together are the honesty fix, and both are small.
 
 | | Work | Why this way |
 |---|---|---|
-| a | Call `sweep()` after a successful `prepare` | The cache has just grown, and that code is already off the GUI thread (§5.3). One `stat` per entry. Makes SPEC §5.4 true, which is the cheapest correction available |
+| a ✅ | Call `sweep()` after a successful `prepare` | The cache has just grown, and that code is already off the GUI thread (§5.3). One `stat` per entry. Makes SPEC §5.4 true, which is the cheapest correction available |
 | b | Usage in the menu label, computed on `aboutToShow`: `Clear Index Cache (362 MB in 20 files)` | `usage()` is called today *only after clearing*, so the cost cannot be seen without destroying the thing being measured. No new dialog and no new concept |
 | c | A cache block in the settings dialog: usage, the cap as a spin box, "Clear now" | §5.4 already promises "configurable". A cap belongs where it can be changed rather than in `DEFAULT_CAP_BYTES`. The dialog is open for item 6's work anyway |
 | d | An orphan pass, **separate** from the LRU | The header already carries `source.path`, so this is one page read per sidecar and needs no `format_version` bump. An orphan is worth dropping while far under the cap, which is exactly why it cannot be a mode of `sweep()` |
@@ -512,6 +628,48 @@ credential vault -- at which point this stops being a feature and becomes a
 locator plus a login struct.
 
 
+### 15. The source factory `GzipSource` has been waiting for since D12 ✅ **FIXED 2026-11-29**
+
+**Found 2026-11-29 while scoping SPEC §18.10.**
+
+`Session.add_files` hardcodes `FileSource` for every path. `_add_source` below it
+is already generic -- it takes a `LogSource` -- so the gap is one function wide.
+
+**`GzipSource` is built, documented, unit-tested, and referenced by nothing but
+its own tests.** Same shape as item 13: the implementation exists and the call
+site does not. SPEC §18.3's claim that D12's precedent is "exact" was therefore
+half right -- the technique is a precedent, the wiring was never done.
+
+**The live defect:** `ui/mainwindow.py`'s `LOG_SUFFIXES` admits `.gz`, so
+drag-and-drop accepts a gzipped log and opens it through `FileSource` as raw
+DEFLATE bytes. Either wire the factory or stop accepting the suffix; opening it
+as noise is the one option that should not survive. (`.csv` and `.jsonl` are
+also in that set with no dedicated source, which is fine -- D17 displays both
+verbatim.)
+
+**FIXED 2026-11-29 as part of M10b.** `logweave/source/factory.py` dispatches
+on the locator; `Session.add_files` calls it instead of constructing a
+`FileSource`. A `.gz` now opens as plain text -- asserted by
+`test_a_gzipped_log_opens_as_a_gzip_source`, which reads the first four bytes
+back and expects `2026` rather than DEFLATE noise. `GzipSource` has a caller
+for the first time since D12.
+
+Two things came out of the wiring that the item did not anticipate. The
+indexable path had to be separated from the display origin (`index_path()` on
+`LogSource`), because a channel locator is a *name* and `Path("System").stat()`
+raises -- so this was a prerequisite of M10b rather than a neighbour. And
+`.evtx` was deliberately **not** added to the directory-drop set: a single
+dropped file is already accepted whatever its suffix, so the only thing that
+set governs is the bulk guess, and at 250-300 us an event a drop of
+`winevt\Logs` is minutes of unasked-for work. The open dialog offers it via a
+separate `DIALOG_SUFFIXES`.
+
+The original scope, for the record: phase 2 needs (a) the factory and (b) the
+split of the indexable path from the
+display origin in `_add_source`, both specified in SPEC §18.10. **Doing it for
+gzip first is nearly free and makes M10b a smaller change** -- and it retires a
+defect that is in v1.0 today.
+
 ## Tier 2 — measured breaches, bounded, after v1.0
 
 In this order. SPEC §14.2 carries the detail; the numbering there is its own.
@@ -519,7 +677,7 @@ In this order. SPEC §14.2 carries the detail; the numbering there is its own.
 | # | Item | Where | Standing |
 |---|---|---|---|
 | 7 | **Severity regex fallback**, 7.4 MB/s against NFR-3's 100 MB/s | §14.2 item 1, risk R11 | The only *kernel* budget breach. Affects only formats whose level word is not at a predictable offset, and detection reports which those are. Fix is a NumPy multi-pattern matcher |
-| 8 | **Filter apply against NFR-9** — 523 ms at 20.2 M rows | §14.2 item 7 | 5% over. The README already corrects §14.2 to cost this against `filters.apply` rather than `derive_checkpoints`. Overlaps heavily with item 4 |
+| 8 | **Filter apply against NFR-9** — 523 ms at 20.2 M rows | §14.2 item 7 | 5% over. `PERFORMANCE.md` already corrects §14.2 to cost this against `filters.apply` rather than `derive_checkpoints`. Overlaps heavily with item 4 |
 | 9 | **Fixed-pitch glyph atlas**, 18.5 ms long-line repaint | §14.2 item 4 | **Re-measure before building.** The 18.5 ms was measured at small corpus size with item 1 present; the attribution may have moved |
 | 10 | **Within-file chunk parallelism** | SPEC §5.2 | Unbuilt, and recorded only as "the honest limit of M2b" — it is *not* in §14.2 as work. One multi-gigabyte file indexes at one-core speed however many cores are idle |
 | 11 | **Chunked `FileIndex` appending in place** | §14.2 item 6 | 13 ms splice on a 2 M-entry index. Breaches nothing yet, but it is the term that decides how large a set can be *tailed* |
@@ -551,7 +709,7 @@ construction.
 Small, and it is why item 1 survived eight milestones and a green suite.
 
 1. **No committed harness reproduced the gigabyte set.** ✅ **FIXED.** The
-   README's 1.342 GB figures came from "a throwaway script, not a committed
+   `PERFORMANCE.md`'s 1.342 GB figures came from "a throwaway script, not a committed
    harness… repeatable in shape but not by a single command" -- the one place
    in the project where a measurement could not be re-run, and the place the
    worst defect was found.
@@ -559,7 +717,7 @@ Small, and it is why item 1 survived eight milestones and a green suite.
    It turned out `tools/gen_corpus.py` was *close*: `scenario_perf` already
    wrote `ymd_hms_dot_f` and already anchored every file at the same instant
    over the same 24 hours, which is the hard part. Two things were hardcoded:
-   the multi-file set was always **ten** files where the README measures
+   the multi-file set was always **ten** files where `PERFORMANCE.md` measures
    **eight**, and a same-sized `single.log` was always written beside it, so
    asking for a 1.342 GB eight-file set meant generating 2.7 GB and ignoring
    half -- the friction that stops a measurement being re-run at all. Now
@@ -572,7 +730,7 @@ Small, and it is why item 1 survived eight milestones and a green suite.
    ```
 
    Eight files of 160 MiB, 1,342,177,280 bytes, ~20.17 M entries at
-   ~66.6 bytes each -- against the README's recorded 20,166,768, which is
+   ~66.6 bytes each -- against the recorded 20,166,768, which is
    0.008% out and moves with `--seed` because line lengths vary. The byte
    total does not move, because generation runs to a target.
 
@@ -605,7 +763,7 @@ Small, and it is why item 1 survived eight milestones and a green suite.
    with the entries in **one source**, which is 2.5 M and is what `--entries`
    sets. Anchoring on the wrong one understates it by ~8x. It also made the
    rise look sub-linear, which produced a second wrong conclusion — that no
-   formula could be printed at all — when the README's four measurements run a
+   formula could be printed at all — when `PERFORMANCE.md`'s four measurements run a
    steady 2.0–3.2 µs a row per thousand entries from 20,000 to 25 M. The error
    was caught by the tool's own output disagreeing with the table two screens
    above it, which is an argument for printing derived numbers next to measured
@@ -628,42 +786,74 @@ runs per push. Guarded by `tests/unit/test_harness.py` (11 tests).
 
 ## Order
 
+Done, in the order it happened:
+
 ```
-0 ✅                   the access violation when files are dropped while
-                       indexing — three causes, all of them the window letting
-                       go of an object a live thread still used
-1 ✅ → 2 ✅ → 3 ✅     land the tree, clean
-4 ✅                   parallel checkpoints — NFR-4 now holds to ~50M rows
-5 ✅                   licences, About, start measured and decomposed
-                       → NFR-12 split: warm met, cold recorded, Nuitka declined
-                       → signing certificate deferred to 1.1 (item 12)
-6 ✅                   ruleset I/O — the last feature owed, and FR-31 with it
-                       → the v1.0 gate is empty
-harness ✅             the gigabyte set is one command; the paint bench is
-                       sensitive again, and says so when it is not
-7 → 10 → 11 → 8 → 9    performance, re-measuring 9 first
-FR-39 if it fits; 1.1 opens with item 12 (signing), then 13 (cache
-                       housekeeping -- a, b small) and FR-7
-phase 2                M10a measures `EvtFormatMessage` before the rest is
-                       designed (SPEC §18.5); item 13(a) lands before M10c,
-                       because a durable spill is what the 10 GiB cap bounds
-                       (SPEC §18.3); item 14 is out of scope
+0  ✅  the access violation when files are dropped while indexing -- three
+       causes, all of them the window letting go of an object a live thread
+       still used
+1  ✅  the paint-path defect -- the paint path is now flat in file size
+3  ✅  _apply_offsets rebuilt the checkpoints once per source
+2  ✅  land the tree -- v1.0 committed 2026-11-26
+4  ✅  parallel checkpoints -- NFR-4 now holds to ~50M rows
+5  ✅  licences, About, start measured and decomposed
+       -> NFR-12 split: warm met at 824 ms, cold recorded at 2.6-3.6 s
+       -> Nuitka declined on the evidence; signing deferred (item 12)
+6  ✅  ruleset I/O -- the last feature owed, and FR-31 with it
+       -> the v1.0 ship gate closed empty
+   ✅  harness debt -- the gigabyte set is one documented command, and the
+       paint bench is sensitive again and says so when it is not
+16 ✅  the multi-line detection cliff -- a v1.0 defect found by the phase-2
+       scaffold. Any log averaging four or more physical lines an entry
+       indexed to nothing, and force_format could not override it
+15 ✅  the source factory -- GzipSource had been built, tested and wired to
+       nothing since D12, so a dropped .gz opened DEFLATE bytes as text
+13a ✅ cache housekeeping: something finally calls sweep()
 ```
 
-Items 1, 3 and 4 are done, and together they are what the application now
-feels like at scale: the paint path is flat in file size, a skew change costs
-one rebuild instead of eight, and a warm reopen of 12 M rows is 474 ms instead
-of 1555 ms.
+Phase 2, the only work in progress:
 
-**The v1.0 ship gate is empty.** Item 6 was the last feature, and it completes
-FR-31. NFR-12 was measured, decomposed and split into a warm budget that is
-met and a cold figure that is recorded, with Nuitka declined on the evidence
-rather than left owed. The signing certificate — the last thing standing in
-the gate, and a purchase rather than a task — is **deferred to 1.1 as item
-12**, so v1.0 ships unsigned and says so.
+```
+M10a  ✅  bindings, scaffold, and the §18.5 measurement that moved the design:
+          a description costs 250-300 us an event and threads do not help, so
+          the XPath prefilter is the mechanism rather than an optimisation
+M10b  ✅  EventLogSource for saved .evtx and for channels, plus the factory
+          (items 15 and 16 both fell out of this and are fixed)
+M10b' ✅  the render moved onto the warm worker, with progress and cancel;
+          a channel opens from File -> Open Event Log... and from a profile
+M10c  ✅  live channels: pull subscription, durable spill, resume bookmark,
+          ChangeKind.GAPPED, and the spill cache (item 13a with it)
+M10d  ⬜  the channel picker -- enumerate, mark readable, show counts
+M10e  ⬜  structured payloads in the detail pane (closes ADR 5)
+```
 
-The **harness debt** is paid as well -- the large set is reproducible by one
-documented command, and the paint benchmark now runs at a size where the class
-of defect that hid in it is visible *and* states its own blind spot when it is
-not. That was the backlog's own next-most-defensible item on the grounds that it
-"belongs with item 1 rather than after it".
+Then, in this order:
+
+```
+12        signing, once there is a certificate
+13 b-d    the rest of cache housekeeping (b and c are small)
+7 -> 10 -> 11 -> 8 -> 9    performance, re-measuring 9 first
+FR-7      SSH/SFTP sources, if they are wanted at all
+FR-39     light and dark theme -- the one 'should' worth keeping
+```
+
+Not scheduled: item 14 (remote channels), and the cut-from-v1 table above.
+FR-11 (syslog) is phase 3 by construction.
+
+### What that order bought
+
+Items 1, 3 and 4 together are what the application now feels like at scale:
+the paint path is flat in file size, a skew change costs one rebuild instead of
+eight, and a warm reopen of 12 M rows is 474 ms instead of 1555 ms.
+
+The **harness debt** is why item 1 survived eight milestones and a green suite,
+and paying it is what makes the rest of this list trustworthy: the large set is
+reproducible by one documented command, and the paint benchmark now runs at a
+size where the class of defect that hid in it is visible *and* states its own
+blind spot when it is not.
+
+**Items 16 and 15 are the ones worth remembering**, because neither was on this
+list until phase 2 went looking somewhere else. A v1.0 defect that indexed
+ordinary multi-line logs to nothing, and a source class wired to nothing at all
+while the UI advertised the file type it handled. Both were found by building
+the Event Log scaffold, which is an argument for building the scaffold first.

@@ -27,9 +27,9 @@ Usage
     python tools/gen_corpus.py --out tests/corpus --perf 1mb,100mb
     python tools/gen_corpus.py --out D:/big --perf 1gb --only perf
 
-The large set the README measures on
+The large set docs/PERFORMANCE.md measures on
 ------------------------------------
-The README's large-set section and SPEC 14.1i are measured on **1.342 GB in
+docs/PERFORMANCE.md's large-set section and SPEC 14.1i are measured on **1.342 GB in
 eight files**. That set is reproduced by:
 
     python tools/gen_corpus.py --out D:/big --only perf \
@@ -694,7 +694,7 @@ PERF_PARTS = 10
 How many files `--perf-multi` splits a tier across, by default.
 
 Ten is NFR-2's shape -- "10 x 100MB files". It is a default rather than a
-constant because the large-set measurements in the README (SPEC 14.1i) were
+constant because the large-set measurements in docs/PERFORMANCE.md (SPEC 14.1i) were
 taken on **eight** files, and for a while nothing committed could reproduce
 that set; see `--perf-files`.
 """
@@ -707,7 +707,7 @@ def scenario_perf(out: Path, rng: random.Random, target_bytes: int,
     One large file, and optionally the same byte budget split across `parts`.
 
     `single` exists so a multi-file set can be generated *without* a
-    same-sized single file beside it. Reproducing the README's 1.342 GB
+    same-sized single file beside it. Reproducing docs/PERFORMANCE.md's 1.342 GB
     eight-file set otherwise meant generating 2.7 GB and ignoring half, which
     is the kind of friction that stops a measurement being re-run at all.
 
@@ -768,7 +768,7 @@ def main(argv: list[str] | None = None) -> int:
                     metavar="N",
                     help=f"how many files --perf-multi splits a tier across "
                          f"(default: {PERF_PARTS}, which is NFR-2's shape). "
-                         f"Use 8 to reproduce the README's large set")
+                         f"Use 8 to reproduce the documented large set")
     ap.add_argument("--perf-no-single", action="store_true",
                     help="with --perf-multi, do not also write the "
                          "same-sized single.log beside it")

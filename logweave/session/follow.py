@@ -99,6 +99,19 @@ class FollowState:
     """Bytes of a part-written line held back (SPEC 7.3)."""
     truncations: int = 0
     note: str = ""
+    reported: ChangeKind | None = None
+    """
+    A kind the watcher reported that cannot be recovered by asking later.
+
+    For a file this stays None on purpose -- see `_on_change`. It is set only
+    by a watcher that knows something the owner thread cannot find out for
+    itself, which at present means exactly one thing: `ChangeKind.GAPPED`
+    from an Event Log subscription, where `EvtSubscribeStrict`'s refusal is
+    the only evidence a gap existed and it is visible only on the thread that
+    held the subscription (SPEC 18.6).
+    """
+    gaps: int = 0
+    """How many times this source reported a gap. Shown next to the source."""
 
     @property
     def live(self) -> bool:
@@ -115,6 +128,14 @@ class FollowTick:
     first_changed_row: int = 0
     """Lowest merged row whose content may have moved. `total` when none did."""
     truncated: list[int] = field(default_factory=list)
+    gapped: list[int] = field(default_factory=list)
+    """
+    Sources that reported records they will never see (SPEC 18.6).
+
+    Separate from `truncated` because the remedy is different: a truncated
+    source is re-indexed into a new generation, and a gapped one is indexed
+    normally -- there is nothing to repair, only something to say.
+    """
     rotated: list[int] = field(default_factory=list)
     """Sources frozen by a rotation. Their successors are at the end of the list."""
     successors: list[str] = field(default_factory=list)
@@ -125,7 +146,8 @@ class FollowTick:
 
     @property
     def anything(self) -> bool:
-        return bool(self.changed or self.truncated or self.rotated or self.went_stale)
+        return bool(self.changed or self.truncated or self.rotated
+                    or self.went_stale or self.gapped)
 
 
 class FollowEngine:
@@ -248,9 +270,22 @@ class FollowEngine:
         the poller's guess from four numbers, and `apply` asks
         `FileSource.detect_change` on the owner thread, which can look at the
         file properly.
+
+        **`GAPPED` is the one exception, and it has to be.** It is not a guess
+        at all: it is a refusal by `EvtSubscribeStrict`, seen only by the
+        thread that held the subscription, and asking again on the owner
+        thread cannot recover it -- by then the subscription has been
+        re-established and reports nothing unusual. A kind that no later
+        question can answer is one that must be carried (SPEC 18.6).
         """
         with self._lock:
             self._dirty.add(str(event.source_id))
+            if event.kind is ChangeKind.GAPPED:
+                state = self.states.get(str(event.source_id))
+                if state is not None:
+                    state.reported = ChangeKind.GAPPED
+                    if event.note:
+                        state.note = event.note
         if self.notify is not None:
             self.notify()
 
@@ -301,9 +336,24 @@ class FollowEngine:
     def _apply_one(self, pos: int, state: FollowState, tick: FollowTick) -> None:
         ss = self.session.sources[pos]
         src = ss.source
-        kind = (src.detect_change(state.identity)
-                if isinstance(src, FileSource) and state.identity is not None
-                else ChangeKind.APPENDED)
+        reported, state.reported = state.reported, None
+        if reported is not None:
+            kind = reported
+        elif isinstance(src, FileSource) and state.identity is not None:
+            kind = src.detect_change(state.identity)
+        else:
+            kind = ChangeKind.APPENDED
+
+        if kind is ChangeKind.GAPPED:
+            # The spill still grew -- the subscription re-rendered from
+            # wherever it could resume -- so the appended bytes are indexed
+            # exactly as usual. What is different is that a stretch of the
+            # channel is missing *before* them, and that is recorded rather
+            # than repaired, because nothing can repair it (SPEC 18.6).
+            state.gaps += 1
+            tick.gapped.append(pos)
+            self._append(pos, state, tick)
+            return
 
         if kind in (ChangeKind.APPENDED, ChangeKind.UNCHANGED, ChangeKind.VANISHED):
             # VANISHED included on purpose: SPEC 7.2 says to read the open
