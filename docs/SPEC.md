@@ -964,6 +964,19 @@ a few seconds at the top of the size range, run in the background with the old
 index still serving paints. Its `FileIndex` and sidecar are untouched, so
 re-enabling is immediate.
 
+**The dock carries no width floor of its own.** The source panel is a
+`QDockWidget` holding a `QListWidget`, and the window sets no minimum on
+either beyond `setMinimumWidth(1)` on the list — which is there to *remove*
+one, since `QAbstractScrollArea.minimumSizeHint` would otherwise stop a drag
+at ~58px. Someone who wants the panel down to a sliver of lane colours and
+tick boxes, with the width given back to the log, gets it. What is left is
+Qt's own: `QDockWidgetLayout` takes the larger of the content minimum and the
+title bar's, so the drag stops at **60px** measured against this theme — the
+frame plus the close and float button slots. Below that means replacing the
+title bar with a `setTitleBarWidget` of ours (42px measured, at the cost of
+the title text and the close button), which is not worth it while
+**View ▸ Sources** already hides the dock outright.
+
 ---
 
 ## 7. Follow engine

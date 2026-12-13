@@ -1954,9 +1954,14 @@ class MainWindow(QMainWindow):
         self.source_list.setContextMenuPolicy(
             Qt.ContextMenuPolicy.CustomContextMenu)
         self.source_list.customContextMenuRequested.connect(self._source_menu)
+        # No floor of our own on the dock width: someone who wants the
+        # sources list down to a sliver of aliases should get it. The
+        # list's own minimumSizeHint would otherwise stop the drag at
+        # about 58px, so take that off too; what is left is the dock
+        # title bar's minimum (~80px), which is Qt's and not ours.
+        self.source_list.setMinimumWidth(1)
         self.sources_dock.setWidget(self.source_list)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.sources_dock)
-        self.sources_dock.setMinimumWidth(220)
 
     # ------------------------------------------------------------------
     # opening

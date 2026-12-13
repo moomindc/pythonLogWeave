@@ -206,6 +206,41 @@ def test_rebuilding_the_dock_does_not_toggle_anything(window, corpus):
     assert window.source_list.item(1).checkState() == Qt.CheckState.Unchecked
 
 
+def test_the_dock_can_be_dragged_narrower_than_its_contents(window, corpus):
+    """
+    The dock width is the reader's, not ours (SPEC §6.5).
+
+    It carried `setMinimumWidth(220)` from M3 until 2026-11-30 -- a comfortable
+    default written as a floor -- so a drag stopped there with no way past it.
+    The floor that remains is Qt's own, from the dock title bar, and it is a
+    style metric: 60px on Windows under the application theme, 27 on the
+    offscreen platform these tests run on. So the floor is *measured* here
+    rather than asserted; what is asserted is that it is not a number of ours
+    and that the layout honours a width above it exactly.
+
+    `resizeDocks` posts a layout request, and the dock area applies it on the
+    next activation -- so reading `width()` without `activate()` returns the
+    width from *before* the call, which is a trap worth knowing: the first
+    draft of this test read the previous request's answer every time and still
+    looked plausible.
+    """
+    window.open_paths(sorted((corpus / "basic").glob("*.log")))
+    dock = window.sources_dock
+
+    # The list must not become the new floor in the title bar's place: its own
+    # `QAbstractScrollArea` hint is ~58px, which `setMinimumWidth(1)` removes.
+    assert window.source_list.minimumWidth() == 1
+
+    def drag_to(px: int) -> int:
+        window.resizeDocks([dock], [px], Qt.Orientation.Horizontal)
+        window.layout().activate()
+        return dock.width()
+
+    floor = drag_to(1)
+    assert floor < 220, f"a minimum of ours is back: {floor}px"
+    assert drag_to(floor + 40) == floor + 40
+
+
 # ---------------------------------------------------------------------------
 # reporting (FR-19)
 # ---------------------------------------------------------------------------

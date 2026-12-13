@@ -22,7 +22,7 @@ large files.
 ## Status
 
 **v1.0 is complete** (M0–M9, 2026-11-26) and **phase 2 is four milestones in**.
-1,715 tests, green on Windows and Linux.
+1,716 tests, green on Windows and Linux.
 
 ### What works
 
@@ -337,7 +337,7 @@ descriptions is minutes of work, and the default is the last 24 hours.
 
 | | |
 |---|---|
-| Left dock | Each source with its lane colour, entry count and detected format. Untick one to hide its rows without closing the file; hover for the encoding and detection confidence |
+| Left dock | Each source with its lane colour, entry count and detected format. Untick one to hide its rows without closing the file; hover for the encoding and detection confidence. Drag its inner edge to whatever width you want — there is no floor of ours, only the ~60px the dock's own title bar needs |
 | Right gutter | One lane per source, so you can see at a glance which file a run of rows came from |
 | Left edge | A severity bar, so errors are findable without reading the level word |
 | Ctrl+C | Copy the selected rows with `app.log:1` attribution |
@@ -370,6 +370,7 @@ descriptions is minutes of work, and the default is the last 24 hours.
 | View ▸ Highlighting | Which rule sets are in force, plus **Edit Rules** — see below |
 | Right-click a dock row | Follow that one file, or stop — independently of the others |
 | Double-click a dock row | Rename that source; clear the name to go back to the default |
+| View ▸ Sources | Hide the dock altogether, and bring it back. Dragging it narrow keeps the lane colours and the tick boxes; this gives the whole width to the log |
 | Ctrl+Shift+O | Open a profile: a saved session, with its files, names, colours, filter and bookmarks — see below |
 | Ctrl+S / Ctrl+Shift+S | Save this session as a profile / save it as a new one |
 | File ▸ Recent Logs / Recent Profiles | The last ten of each, checked against the disk before they are offered |

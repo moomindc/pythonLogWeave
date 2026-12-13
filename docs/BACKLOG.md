@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Status** | Live — the ordered plan of record |
-| **Date** | 2026-11-29 |
+| **Date** | 2026-12-01 |
 | **Owner** | Dan |
 | **Companions** | [`PRD.md`](PRD.md) (what and why), [`SPEC.md`](SPEC.md) (how), [`JOURNAL.md`](JOURNAL.md) (what each milestone found), [`PERFORMANCE.md`](PERFORMANCE.md) (numbers at scale) |
 
@@ -784,6 +784,36 @@ runs per push. Guarded by `tests/unit/test_harness.py` (11 tests).
 
 ---
 
+## Found in use
+
+### 17. The sources dock would not narrow past 220px ✅ **FIXED 2026-11-30**
+
+**Reported 2026-11-30, by using the thing.** Dragging the sources dock narrower
+stopped dead well short of where the reader wanted it. Nothing in the PRD or
+SPEC asked for a floor there; `mainwindow._build_sources_dock` simply ended with
+`self.sources_dock.setMinimumWidth(220)`, written with the dock itself at M3
+(8fc3a2e, 2026-11-07) and never revisited. 220px is a reasonable *default*
+width for a row of swatch, alias and entry count — which is what the row was
+then and still is — and setting it as the **minimum** was the mistake: a
+comfortable width was quietly made the narrowest permitted one.
+
+**Fixed** by deleting that line and adding `setMinimumWidth(1)` to the
+`QListWidget` — the second is there to remove a floor rather than set one, since
+`QAbstractScrollArea.minimumSizeHint` is ~58px and would have become the new
+stop. Measured on the real window with `resizeDocks`: 200, 120 and 60 are all
+honoured, and 1 lands at **60px**, which is Qt's own minimum for the dock title
+bar and not ours (SPEC §6.5). The initial width is unchanged at 256px — it came
+from the list's size hint, never from the minimum — and nothing persists dock
+geometry, so no saved layout is affected. `tests/ui` green.
+
+**The general point.** A default written as a minimum is a constraint nobody
+revisits, because it never errors — it just quietly refuses a drag, and the
+reader assumes the application means it. Worth a look wherever else this project
+sets a minimum to get a starting size: `setMinimumWidth` is the wrong tool for
+that, `sizeHint` is the right one.
+
+---
+
 ## Order
 
 Done, in the order it happened:
@@ -809,6 +839,9 @@ Done, in the order it happened:
 15 ✅  the source factory -- GzipSource had been built, tested and wired to
        nothing since D12, so a dropped .gz opened DEFLATE bytes as text
 13a ✅ cache housekeeping: something finally calls sweep()
+17 ✅  the sources dock would not narrow past 220px -- a comfortable default
+       written as a minimum at M3 and never revisited; the drag now stops
+       at Qt's 60px title-bar floor instead of ours
 ```
 
 Phase 2, the only work in progress:

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Append-only record, one entry per milestone |
+| **Status** | Append-only record: one entry per milestone, plus what using the application has found since |
 | **Companions** | [`PRD.md`](PRD.md) (what and why), [`SPEC.md`](SPEC.md) (how), [`BACKLOG.md`](BACKLOG.md) (what is still owed), [`PERFORMANCE.md`](PERFORMANCE.md) (numbers at scale) |
 
 What each milestone delivered, and **what building it found** -- the
@@ -1871,3 +1871,50 @@ waiting on Windows to log something. That exercises the whole
 signal → drain → append → notify path, and it does prove the code reacts
 correctly — but it does not prove the handle fires for a genuinely new event.
 Closing that needs one elevated `eventcreate` against a followed channel.
+
+---
+
+## Found in use after 1.1 — the sources dock would not narrow
+
+Not a milestone: one line of UI, reported by using the application. **Dragging
+the sources dock narrower stopped at 220px**, and no amount of pulling got past
+it, because `_build_sources_dock` ended with
+`self.sources_dock.setMinimumWidth(220)` — written with the dock at M3
+(8fc3a2e) and never looked at again.
+
+**The number was never wrong; the method was.** 220px is a sensible *default*
+for a row of swatch, alias and entry count, and that is exactly what the row
+has always been. It was set as the **minimum**, which is a different claim
+altogether: not "start here" but "never less than this". The reader who wants
+the panel down to a sliver of lane colours and the width given back to the log
+is told no, silently, by a drag that simply stops. Nothing errors, so nobody
+revisits it — and a refusal that looks deliberate reads as the application
+meaning it. `setMinimumWidth` is the wrong tool for a starting size; `sizeHint`
+is the right one, and it was already giving the dock its 256px.
+
+**The fix is one deletion and one odd-looking addition.** The deletion is the
+220. The addition is `setMinimumWidth(1)` on the `QListWidget`, which is there
+to *remove* a floor rather than set one: `qSmartMinSize` only takes an explicit
+minimum when it is greater than zero, so leaving it unset means
+`QAbstractScrollArea.minimumSizeHint` — ~58px of frame and scrollbar extents —
+becomes the new stop as soon as the 220 is gone. Measured on the real window:
+200, 120 and 60 honoured exactly, 1 landing on **60px**, which is Qt's
+(`QDockWidgetLayout` takes the larger of the content minimum and the title
+bar's). Going below that means supplying our own `setTitleBarWidget` — 42px
+measured, at the cost of the title text and the close button — which is not
+worth it while **View ▸ Sources** hides the dock outright.
+
+**The test found a trap worth recording.** `resizeDocks` posts a layout
+request; the dock area applies it on the next activation. So reading
+`dock.width()` straight after the call returns the width from *before* it, and
+the first draft of the regression test read the previous request's answer every
+time — passing and failing for reasons unconnected to what it was asserting,
+while looking entirely reasonable. With `window.layout().activate()` between
+the request and the read, the offscreen platform's floor is 27px against the
+themed 60, which is why the test measures the floor and asserts only that it is
+not one of **ours** (`floor < 220`) rather than asserting a pixel count. Both
+halves were checked against the unfixed code: restoring the 220 fails
+`floor < 220`, and dropping the list's minimum fails the assertion that guards
+it.
+
+Recorded in SPEC §6.5 and BACKLOG item 17.
