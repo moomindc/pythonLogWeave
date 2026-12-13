@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-PACKAGE = ROOT / "logweave"
+PACKAGE = ROOT / "src" / "logweave"
 ENGINE_LAYERS = ["source", "index", "merge", "session", "highlight", "profile"]
 """
 `highlight` is here although SPEC 1 numbers it with the UI.

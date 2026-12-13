@@ -46,8 +46,9 @@ set "LABEL=sublime"
 set "REPS=3"
 set "TIMEOUT=900"
 set "PERF=C:\temp\logweave-perf\perf-1gb"
-set "RESULTS=%~dp0bench-open-results.csv"
-set "TRACE=%~dp0bench-open-trace-%LABEL%.csv"
+if not exist "%~dp0..\bench-results" mkdir "%~dp0..\bench-results"
+set "RESULTS=%~dp0..\bench-results\bench-open-results.csv"
+set "TRACE=%~dp0..\bench-results\bench-open-trace-%LABEL%.csv"
 
 if not exist "%SUBL_SRC%\sublime_text.exe" (
     echo Not found: %SUBL_SRC%\sublime_text.exe

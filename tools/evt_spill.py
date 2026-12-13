@@ -92,7 +92,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from logweave.source.eventlog import (  # noqa: E402
     SEVERITY_WORD,
@@ -276,8 +276,8 @@ def check(path: Path) -> list[str]:
     finding -- and item 16 is the case where even the declared one returns zero.
     """
     # Same as tools/bench.py: a checkout being edited is not pip-installed, and
-    # sys.path[0] is this directory rather than the repo root.
-    root = str(Path(__file__).resolve().parent.parent)
+    # sys.path[0] is this directory rather than the package root.
+    root = str(Path(__file__).resolve().parent.parent / "src")
     if root not in sys.path:
         sys.path.insert(0, root)
     try:

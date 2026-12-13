@@ -46,7 +46,7 @@ The vendored licence texts, beside this module.
 `Path(__file__).with_name` for the same reason `ui.app` locates its icon that
 way: it is the one form that works unchanged in a source checkout, in an
 installed wheel where `pyproject.toml` ships `licenses/*.txt` as package data,
-and in the frozen build where `tools/build_exe.py` puts them back with
+and in the frozen build where `packaging/build_exe.py` puts them back with
 `--add-data`.
 """
 
@@ -171,7 +171,7 @@ def _own_roots(extras: tuple[str, ...]) -> list[str]:
         if roots:
             return roots
 
-    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
     if not pyproject.exists():
         return []
     try:

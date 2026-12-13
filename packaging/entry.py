@@ -1,5 +1,5 @@
 """
-Entry point for the frozen build -- `tools/build_exe.py` hands PyInstaller this
+Entry point for the frozen build -- `packaging/build_exe.py` hands PyInstaller this
 file and not `logweave/__main__.py`.
 
 Two things have to happen here that cannot happen there:

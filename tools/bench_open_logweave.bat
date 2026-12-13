@@ -26,12 +26,13 @@ set "LABEL=logweave"
 set "REPS=3"
 set "TIMEOUT=900"
 set "PERF=C:\temp\logweave-perf\perf-1gb"
-set "RESULTS=%~dp0bench-open-results.csv"
-set "TRACE=%~dp0bench-open-trace-%LABEL%.csv"
+if not exist "%~dp0..\bench-results" mkdir "%~dp0..\bench-results"
+set "RESULTS=%~dp0..\bench-results\bench-open-results.csv"
+set "TRACE=%~dp0..\bench-results\bench-open-trace-%LABEL%.csv"
 
 if not exist "%APP%" (
     echo Not found: %APP%
-    echo Build it first:  python tools\build_exe.py
+    echo Build it first:  python packaging\build_exe.py
     exit /b 1
 )
 

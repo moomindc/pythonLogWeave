@@ -1,5 +1,5 @@
 """
-`tools/build_exe.py`'s publish step.
+`packaging/build_exe.py`'s publish step.
 
 The build script is not part of the package, so it is loaded from its path. It
 imports nothing but the standard library, which is what lets this run in the
@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def _load():
     spec = importlib.util.spec_from_file_location(
-        "build_exe", ROOT / "tools" / "build_exe.py")
+        "build_exe", ROOT / "packaging" / "build_exe.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -125,8 +125,8 @@ def test_version_is_parsed_from_the_package_source(monkeypatch, tmp_path):
     build script needs no Qt on the path to decide what to call the file. The
     parse is what can break, so it is given a source file of its own.
     """
-    package = tmp_path / "logweave"
-    package.mkdir()
+    package = tmp_path / "src" / "logweave"
+    package.mkdir(parents=True)
     (package / "__init__.py").write_text(
         "# a docstring and imports sit above it in the real file\n"
         '__version__ = "1.2.3"\n', encoding="utf-8")
@@ -139,8 +139,8 @@ def test_version_resource_pads_to_four_parts(monkeypatch, tmp_path):
     Windows wants a four-part version; `__version__` has three. A short quad
     makes PyInstaller fail while `eval`ing the generated file, late in a build.
     """
-    package = tmp_path / "logweave"
-    package.mkdir()
+    package = tmp_path / "src" / "logweave"
+    package.mkdir(parents=True)
     (package / "__init__.py").write_text(
         '__version__ = "1.2.3"\n', encoding="utf-8")
     monkeypatch.setattr(build_exe, "ROOT", tmp_path)
@@ -158,8 +158,8 @@ def test_the_icon_has_the_sizes_windows_asks_for():
     them: Windows picks the nearest size and rescales, so a 256-only icon is
     a blurred smudge in the 16px title bar and in Explorer's details view.
     """
-    icon = ROOT / "logweave" / "ui" / "logweave.ico"
-    assert icon.exists(), "tools/build_exe.py builds without an icon if absent"
+    icon = ROOT / "src" / "logweave" / "ui" / "logweave.ico"
+    assert icon.exists(), "packaging/build_exe.py builds without an icon if absent"
 
     data = icon.read_bytes()
     reserved, kind, count = struct.unpack_from("<HHH", data, 0)
@@ -347,8 +347,8 @@ def test_the_licence_step_generates_a_manifest_and_names_the_texts(tmp_path):
     collecting that file at the time, and the result was a bundle whose licence
     manifest announced a version LogWeave has never had.
     """
-    shutil.copy2(ROOT / "logweave" / "licenses" / "LGPL-3.0.txt", tmp_path)
-    shutil.copy2(ROOT / "logweave" / "licenses" / "GPL-3.0.txt", tmp_path)
+    shutil.copy2(ROOT / "src" / "logweave" / "licenses" / "LGPL-3.0.txt", tmp_path)
+    shutil.copy2(ROOT / "src" / "logweave" / "licenses" / "GPL-3.0.txt", tmp_path)
     files, warning = build_exe.stage_licences(ROOT, "1.2.3", out_dir=tmp_path)
     assert all(Path(f).parent == tmp_path for f in files), (
         "the licence step wrote outside the directory it was given")
@@ -372,7 +372,7 @@ def test_the_licence_step_collects_notice_into_the_bundle(tmp_path):
     becomes a summary of itself.
     """
     for name in ("LGPL-3.0.txt", "GPL-3.0.txt"):
-        shutil.copy2(ROOT / "logweave" / "licenses" / name, tmp_path)
+        shutil.copy2(ROOT / "src" / "logweave" / "licenses" / name, tmp_path)
     files, warning = build_exe.stage_licences(ROOT, "0.0.1", out_dir=tmp_path)
     names = {Path(f).name for f in files}
     assert "NOTICE" in names
@@ -388,7 +388,7 @@ def test_a_missing_notice_does_not_fail_the_build(tmp_path, monkeypatch):
     failure worth refusing to build over.
     """
     for name in ("LGPL-3.0.txt", "GPL-3.0.txt"):
-        shutil.copy2(ROOT / "logweave" / "licenses" / name, tmp_path)
+        shutil.copy2(ROOT / "src" / "logweave" / "licenses" / name, tmp_path)
     empty = tmp_path / "norepo"
     empty.mkdir()
     shutil.copy2(ROOT / "pyproject.toml", empty)

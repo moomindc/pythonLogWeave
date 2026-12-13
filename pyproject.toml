@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "logweave"
-version = "0.0.1"
+dynamic = ["version"]  # src/logweave/__init__.py is the only place the version lives
 description = "Merge many log files into one time-ordered, live-following, syntax-highlighted view"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -13,7 +13,6 @@ license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Dan" }]
 keywords = ["log", "logs", "merge", "tail", "viewer", "logmerger"]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
     "Environment :: X11 Applications :: Qt",
     "Intended Audience :: Developers",
     "Intended Audience :: System Administrators",
@@ -42,7 +41,7 @@ dependencies = [
 # declarations of intent sitting in the place that means "install this":
 #
 #   tomlkit   SPEC 12.1 was amended at M8 to use `tomllib` plus this project's
-#             own emitter -- see logweave/profile/toml_io.py, which explains
+#             own emitter -- see src/logweave/profile/toml_io.py, which explains
 #             why. Keeping it declared downloaded a 400KB parser nothing
 #             imported, and obliged the manifest to report its terms.
 #   watchdog  SPEC 7 lists it for the Linux/macOS watch path, where Windows
@@ -58,7 +57,7 @@ gui = ["PySide6>=6.10.1"]
 # Remote sources (FR-7 / D14), with the credential vault NFR-26 requires.
 ssh = ["paramiko>=3.4", "keyring>=25.0"]
 dev = ["pytest>=8.0", "ruff>=0.6"]
-# Freezing a standalone exe (tools/build_exe.py). Not in `dev`: only a release
+# Freezing a standalone exe (packaging/build_exe.py). Not in `dev`: only a release
 # machine needs it, and the `core` CI job must stay a numpy-only install.
 build = ["pyinstaller>=6.16"]
 all = ["logweave[gui,ssh,dev,build]"]
@@ -70,23 +69,30 @@ Issues = "https://github.com/moomindc/pythonLogWeave/issues"
 [project.scripts]
 logweave = "logweave.__main__:main"
 
+[tool.setuptools.dynamic]
+version = { attr = "logweave.__version__" }
+
 [tool.setuptools.packages.find]
+where = ["src"]
 include = ["logweave*"]
 
 # The application icon is loaded at runtime by `ui.app` (title bar, alt-tab,
 # and the taskbar via the Application User Model ID it sets), so it has to
 # survive `pip install` and not only the frozen build, which gets it through
-# `tools/build_exe.py`'s --add-data.
+# `packaging/build_exe.py`'s --add-data.
 # The licence texts are package data for the same reason, and for a stricter
 # one: SPEC 16.1 requires Qt's LGPL text to be reachable from About, so it has
 # to survive every way LogWeave is installed, not only the release zip. The
 # generated THIRD-PARTY-LICENSES.txt is matched too -- it is absent from a
-# checkout and written into the build by `tools/build_exe.py`.
+# checkout and written into the build by `packaging/build_exe.py`.
 [tool.setuptools.package-data]
 logweave = ["ui/*.ico", "licenses/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A checkout runs its tests without being pip-installed: CI's engine job installs
+# numpy and pytest only, to prove the engine needs nothing else.
+pythonpath = ["src"]
 addopts = "-q --strict-markers"
 markers = [
     "perf: benchmark-grade tests; need a generated perf corpus (deselect with '-m \"not perf\"')",

@@ -235,7 +235,7 @@ def test_pyproject_ships_the_licence_texts_as_package_data():
     import tomllib
     from pathlib import Path
 
-    root = Path(licensing.__file__).resolve().parent.parent
+    root = Path(licensing.__file__).resolve().parents[2]
     data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     patterns = data["tool"]["setuptools"]["package-data"]["logweave"]
     assert any("licenses/" in p for p in patterns), patterns
@@ -255,7 +255,7 @@ def test_we_declare_no_dependency_that_no_module_imports():
     import tomllib
     from pathlib import Path
 
-    root = Path(licensing.__file__).resolve().parent.parent
+    root = Path(licensing.__file__).resolve().parents[2]
     data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     project = data["project"]
     declared = list(project.get("dependencies", []))
@@ -264,7 +264,7 @@ def test_we_declare_no_dependency_that_no_module_imports():
 
     sources = "\n".join(
         path.read_text(encoding="utf-8", errors="replace")
-        for path in (root / "logweave").rglob("*.py"))
+        for path in (root / "src" / "logweave").rglob("*.py"))
 
     for spec in declared:
         got = licensing._requirement(spec, None)

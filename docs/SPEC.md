@@ -49,7 +49,8 @@ The plan, with **what exists after M7 marked**. Unmarked entries are still
 designed and unbuilt; nothing has been built that is not in this list.
 
 ```
-logweave/
+src/logweave/            (moved under src/ on 2026-12-13; module paths elsewhere
+                         in this spec are relative to src/)
   __main__.py            CLI launcher: logweave [files...] [--profile P]        M3
   tomlwrite.py           TOML scalars, escaped by hand; `tomllib` only reads   M9
   licensing.py           the third-party licence manifest (§16.1)              M9
@@ -132,8 +133,10 @@ tools/
   make_test_logs.py      realistic logs to try the GUI on                      M3
   _prototypes.py         M0 kernels, kept as reference rows in the gate        M0
   rotate_sim.py
+packaging/
+  build.ps1  build_exe.py  entry.py  README.txt   the exe build (§16)
 docs/
-  PRD.md  SPEC.md  ADR/
+  PRD.md  SPEC.md  ADR/  DEVELOPING.md  releases/
 ```
 
 Two deviations from the plan above, both deliberate:
@@ -3314,7 +3317,7 @@ CI runs every non-GUI test on both Windows and Linux from the first commit (NFR-
 
 | Artefact | Tooling |
 |---|---|
-| Standalone Windows exe (NFR-19) | `tools/build_exe.py` drives PyInstaller. Qt pruned to QtCore/QtGui/QtWidgets (~40 PySide6 modules excluded by name; QtNetwork, QtSvg, QtOpenGL, QtDBus and QtXml deliberately kept, because Qt plugins link against them), UPX off (antivirus false positives), frozen through `tools/exe_entry.py` so `multiprocessing.freeze_support()` runs before a worker can re-execute the exe as a second window. PyInstaller is given a staging directory under `--work` and never `--dist`: it wipes its own output directory with an unretried `shutil.rmtree`, which a synced tree denies often enough to lose whole builds, so the script moves the result into `dist` itself with retries and a read-only-bit fix, and on failure lands it as `LogWeave.new` beside the old build rather than discarding it. **One-folder, not one-file, is the default** — a one-file build unpacks ~100 MB of Qt into temp on every launch, costing seconds before the first frame against NFR-12's 2 s, so `--onefile` is reserved for handing someone a single file; ~158 MB either way at 0.0.1, measured. Authenticode signing is **built but unused, and the certificate is deferred to 1.1**: v1.0 ships unsigned and says so. Nuitka was named here as the fallback if a measured cold start missed NFR-12; it did miss, and the fallback was **declined on the measurement** rather than taken — see §16.2 |
+| Standalone Windows exe (NFR-19) | `packaging/build_exe.py` drives PyInstaller. Qt pruned to QtCore/QtGui/QtWidgets (~40 PySide6 modules excluded by name; QtNetwork, QtSvg, QtOpenGL, QtDBus and QtXml deliberately kept, because Qt plugins link against them), UPX off (antivirus false positives), frozen through `packaging/entry.py` so `multiprocessing.freeze_support()` runs before a worker can re-execute the exe as a second window. PyInstaller is given a staging directory under `--work` and never `--dist`: it wipes its own output directory with an unretried `shutil.rmtree`, which a synced tree denies often enough to lose whole builds, so the script moves the result into `dist` itself with retries and a read-only-bit fix, and on failure lands it as `LogWeave.new` beside the old build rather than discarding it. **One-folder, not one-file, is the default** — a one-file build unpacks ~100 MB of Qt into temp on every launch, costing seconds before the first frame against NFR-12's 2 s, so `--onefile` is reserved for handing someone a single file; ~158 MB either way at 0.0.1, measured. Authenticode signing is **built but unused, and the certificate is deferred to 1.1**: v1.0 ships unsigned and says so. Nuitka was named here as the fallback if a measured cold start missed NFR-12; it did miss, and the fallback was **declined on the measurement** rather than taken — see §16.2 |
 | Python package | `pip install logweave`, standard `pyproject.toml`, console entry point. `logweave/ui/*.ico` is package data, not a build asset: `ui.app` loads the icon at runtime for the title bar and alt-tab, and sets an Application User Model ID so the taskbar button is grouped under LogWeave rather than under the host `python.exe`. The frozen build gets the same file through `--add-data`, since the exe's own icon resource is a separate thing that Qt does not read |
 | Linux / macOS | Unsupported but installable from PyPI; CI proves the engine builds and passes headlessly |
 

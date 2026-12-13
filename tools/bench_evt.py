@@ -54,7 +54,7 @@ import threading
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from logweave.source.base import SourceError  # noqa: E402
 from logweave.source.wevtapi import (  # noqa: E402

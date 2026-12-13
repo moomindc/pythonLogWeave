@@ -32,7 +32,7 @@ The window, taskbar and alt-tab icon, beside the module that loads it.
 one form that works unchanged in all three layouts this runs in: a source
 checkout; an installed wheel, where `pyproject.toml` ships `ui/*.ico` as
 package data; and the frozen build, where PyInstaller rewrites `__file__` to a
-notional path inside the bundle and `tools/build_exe.py` puts the file there
+notional path inside the bundle and `packaging/build_exe.py` puts the file there
 with `--add-data`.
 """
 
@@ -116,6 +116,12 @@ def _startup(window: MainWindow, argv: list[str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
+
+    if "--selfcheck" in argv[1:]:
+        # The packaging smoke test (packaging/build.ps1); see selfcheck.py.
+        from .selfcheck import run
+
+        return run()
 
     # Qt reads this before the platform plugin loads, so it has to be set before
     # QApplication exists rather than on the window.

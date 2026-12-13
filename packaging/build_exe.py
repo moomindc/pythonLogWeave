@@ -1,10 +1,10 @@
 """
 Build a standalone LogWeave executable with PyInstaller.
 
-    python tools/build_exe.py                # dist/LogWeave/LogWeave.exe
-    python tools/build_exe.py --onefile      # dist/LogWeave.exe
-    python tools/build_exe.py --console      # keep a console for tracebacks
-    python tools/build_exe.py --clean --zip  # fresh build, zipped for release
+    python packaging/build_exe.py                # dist/LogWeave/LogWeave.exe
+    python packaging/build_exe.py --onefile      # dist/LogWeave.exe
+    python packaging/build_exe.py --console      # keep a console for tracebacks
+    python packaging/build_exe.py --clean --zip  # fresh build, zipped for release
 
 A one-folder build is the default because a one-file build unpacks ~100 MB of
 Qt into a temp directory on every launch, which is several seconds before the
@@ -38,7 +38,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 NAME = "LogWeave"
-ENTRY = ROOT / "tools" / "exe_entry.py"
+ENTRY = ROOT / "packaging" / "entry.py"
 HOMEPAGE = "https://github.com/moomindc/pythonLogWeave"
 TIMESTAMP_URL = "http://timestamp.digicert.com"
 """
@@ -96,7 +96,7 @@ def version() -> str:
     `__init__` grows an import of its own this script would need Qt on the
     path just to decide what to call the file.
     """
-    text = (ROOT / "logweave" / "__init__.py").read_text(encoding="utf-8")
+    text = (ROOT / "src" / "logweave" / "__init__.py").read_text(encoding="utf-8")
     match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', text, re.M)
     return match.group(1) if match else "0.0.0"
 
@@ -302,7 +302,7 @@ def stage_licences(root: Path, version_string: str,
     could be cut until an unrelated extra was installed. It is printed at the
     end as well as here, because nobody reads the middle of a PyInstaller log.
     """
-    sys.path.insert(0, str(root))
+    sys.path.insert(0, str(root / "src"))
     try:
         from logweave import licensing
     except ImportError as exc:                           # pragma: no cover
@@ -573,12 +573,12 @@ def main(argv: list[str] | None = None) -> int:
         "--specpath", str(work),
         # The package is imported by name from the entry shim, so the repo root
         # has to be importable at analysis time whether or not it is installed.
-        "--paths", str(ROOT),
+        "--paths", str(ROOT / "src"),
         "--version-file", str(version_resource(work / "version_info.txt")),
     ]
     if args.clean:
         cmd.append("--clean")
-    icon = ROOT / "logweave" / "ui" / f"{NAME.lower()}.ico"
+    icon = ROOT / "src" / "logweave" / "ui" / f"{NAME.lower()}.ico"
     if icon.exists():
         # Both, because they are different icons to Windows. `--icon` writes
         # the resource Explorer draws on the exe; `--add-data` puts the file

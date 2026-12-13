@@ -39,7 +39,7 @@ PARALLEL_EFFICIENCY = 0.70
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 # The shipped modules. From M1 the gate measures the code that actually runs;
 # before that it measured prototypes, which is no longer honest now that real

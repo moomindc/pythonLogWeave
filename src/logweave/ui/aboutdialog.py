@@ -268,7 +268,7 @@ def credits_text() -> str:
     collected = licensing.bundled("NOTICE")
     if collected.strip():
         return collected
-    repo = Path(licensing.__file__).resolve().parent.parent / "NOTICE"
+    repo = Path(licensing.__file__).resolve().parents[2] / "NOTICE"
     if repo.is_file():
         try:
             return repo.read_text(encoding="utf-8", errors="replace")

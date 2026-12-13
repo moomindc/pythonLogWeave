@@ -149,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     exe = args.exe.resolve()
     if not exe.is_file():
-        print(f"not found: {exe}\n  build it first: python tools/build_exe.py",
+        print(f"not found: {exe}\n  build it first: python packaging/build_exe.py",
               file=sys.stderr)
         return 1
 
